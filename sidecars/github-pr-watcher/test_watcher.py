@@ -293,6 +293,83 @@ class WatcherTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_webhook_filters_cross_repo_and_noisy_events(self) -> None:
+        # Cross-repo webhook is ignored
+        other_repo = json.dumps(
+            {"action": "submitted", "repository": {"full_name": "octocat/other-repo"}}
+        ).encode()
+        self.assertFalse(
+            watcher.should_wake_for_webhook("pull_request_review", other_repo, target_repo="octocat/example-repo")
+        )
+        # Matching repo wakes
+        same_repo = json.dumps(
+            {"action": "submitted", "repository": {"full_name": "Octocat/Example-Repo"}}
+        ).encode()
+        self.assertTrue(
+            watcher.should_wake_for_webhook("pull_request_review", same_repo, target_repo="octocat/example-repo")
+        )
+        # Noisy check_run actions (created / in_progress) are ignored; completed wakes
+        self.assertFalse(
+            watcher.should_wake_for_webhook(
+                "check_run",
+                json.dumps({"action": "in_progress", "repository": {"full_name": "octocat/example-repo"}}).encode(),
+                target_repo="octocat/example-repo",
+            )
+        )
+        self.assertTrue(
+            watcher.should_wake_for_webhook(
+                "check_run",
+                json.dumps({"action": "completed", "repository": {"full_name": "octocat/example-repo"}}).encode(),
+                target_repo="octocat/example-repo",
+            )
+        )
+        # Regular issue comment (not a PR) is ignored; PR comment wakes
+        self.assertFalse(
+            watcher.should_wake_for_webhook(
+                "issue_comment",
+                json.dumps({"action": "created", "issue": {"number": 5}}).encode(),
+                target_repo="",
+            )
+        )
+        self.assertTrue(
+            watcher.should_wake_for_webhook(
+                "issue_comment",
+                json.dumps({"action": "created", "issue": {"number": 5, "pull_request": {}}}).encode(),
+                target_repo="",
+            )
+        )
+
+        # End-to-end HTTP check with target_repo set
+        secret = "filter-secret"
+        wake = threading.Event()
+        server = watcher.start_webhook_server(0, secret, wake, target_repo="octocat/example-repo")
+        port = server.server_address[1]
+        try:
+            sig_other = "sha256=" + hmac.new(secret.encode(), other_repo, hashlib.sha256).hexdigest()
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/",
+                data=other_repo,
+                headers={"X-GitHub-Event": "pull_request_review", "X-Hub-Signature-256": sig_other},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 202)
+            self.assertFalse(wake.is_set())
+
+            sig_same = "sha256=" + hmac.new(secret.encode(), same_repo, hashlib.sha256).hexdigest()
+            req2 = urllib.request.Request(
+                f"http://127.0.0.1:{port}/",
+                data=same_repo,
+                headers={"X-GitHub-Event": "pull_request_review", "X-Hub-Signature-256": sig_same},
+                method="POST",
+            )
+            with urllib.request.urlopen(req2) as resp:
+                self.assertEqual(resp.status, 202)
+            self.assertTrue(wake.is_set())
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_prompt_and_sidecar_json_are_repo_agnostic(self) -> None:
         manifest_path = Path(__file__).resolve().parent / "sidecar.json"
         raw = manifest_path.read_text(encoding="utf-8")

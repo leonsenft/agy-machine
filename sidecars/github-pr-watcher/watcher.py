@@ -35,6 +35,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -635,7 +636,49 @@ def verify_github_signature(secret: str, payload: bytes, sig_header: str | None)
     return hmac.compare_digest(expected, sig_header.strip())
 
 
-def start_webhook_server(port: int, secret: str, wake_event: threading.Event) -> http.server.ThreadingHTTPServer:
+CHECK_WAKE_ACTIONS = {"completed", "rerequested", ""}
+WEBHOOK_DEBOUNCE_SECS = 1.5
+
+
+def should_wake_for_webhook(
+    gh_event: str,
+    payload_bytes: bytes,
+    target_repo: str = "",
+) -> bool:
+    if gh_event not in WAKE_WEBHOOK_EVENTS:
+        return False
+    payload: dict[str, Any] = {}
+    if payload_bytes:
+        try:
+            parsed = json.loads(payload_bytes.decode("utf-8"))
+            if isinstance(parsed, dict):
+                payload = parsed
+        except Exception:
+            return not target_repo
+
+    if target_repo:
+        repo_full = ((payload.get("repository") or {}).get("full_name") or "").strip().lower()
+        if repo_full and repo_full != target_repo.strip().lower():
+            return False
+
+    action = (payload.get("action") or "").strip().lower()
+    if gh_event in {"check_run", "check_suite", "workflow_run"}:
+        if action not in CHECK_WAKE_ACTIONS:
+            return False
+    elif gh_event == "issue_comment":
+        issue = payload.get("issue")
+        if isinstance(issue, dict) and "pull_request" not in issue:
+            return False
+    return True
+
+
+def start_webhook_server(
+    port: int,
+    secret: str,
+    wake_event: threading.Event,
+    *,
+    target_repo: str = "",
+) -> http.server.ThreadingHTTPServer:
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
             if self.path.rstrip("/") == "/health":
@@ -665,7 +708,7 @@ def start_webhook_server(port: int, secret: str, wake_event: threading.Event) ->
                 self.end_headers()
                 self.wfile.write(b'{"ok":true,"event":"ping"}\n')
                 return
-            if gh_event in WAKE_WEBHOOK_EVENTS:
+            if should_wake_for_webhook(gh_event, body, target_repo=target_repo):
                 log(f"Webhook received ({gh_event}); waking sync loop immediately")
                 wake_event.set()
             self.send_response(202)
@@ -679,7 +722,7 @@ def start_webhook_server(port: int, secret: str, wake_event: threading.Event) ->
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    log(f"Webhook listener active on http://127.0.0.1:{port} (HMAC verified: {bool(secret)})")
+    log(f"Webhook listener active on http://127.0.0.1:{server.server_address[1]} (HMAC verified: {bool(secret)})")
     return server
 
 
@@ -707,6 +750,12 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=0,
         help="Optional local HTTP port for instant GitHub webhook wakeups (uses $GITHUB_WEBHOOK_SECRET)",
+    )
+    parser.add_argument(
+        "--webhook-debounce",
+        type=float,
+        default=WEBHOOK_DEBOUNCE_SECS,
+        help=f"Seconds to coalesce burst webhook deliveries before polling (default: {WEBHOOK_DEBOUNCE_SECS})",
     )
     parser.add_argument("--once", action="store_true", help="Run a single poll cycle and exit")
     parser.add_argument("--snapshot", action="store_true", help="Seed state file without dispatching")
@@ -785,10 +834,22 @@ def main() -> int:
     pr_filter = set(args.prs or [])
     use_app_auth = has_gh_app_auth()
     wake_event = threading.Event()
+    stop_event = threading.Event()
 
+    def _handle_shutdown(signum: int, _frame: Any) -> None:
+        log(f"Received signal {signum}; shutting down cleanly.")
+        stop_event.set()
+        wake_event.set()
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig_num = getattr(signal, sig_name, None)
+        if sig_num is not None:
+            signal.signal(sig_num, _handle_shutdown)
+
+    server: http.server.ThreadingHTTPServer | None = None
     if args.webhook_port > 0:
         secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "")
-        start_webhook_server(args.webhook_port, secret, wake_event)
+        server = start_webhook_server(args.webhook_port, secret, wake_event, target_repo=args.repo)
 
     log(
         f"Started watching {args.repo} (interval={args.interval}s, app_auth={use_app_auth}, "
@@ -796,39 +857,51 @@ def main() -> int:
     )
 
     backoff = max(args.interval, 5)
-    while True:
-        try:
-            dispatched = run_cycle(
-                owner=owner,
-                repo=repo,
-                repo_nwo=args.repo,
-                workspace=workspace,
-                state_path=state_path,
-                bot_login=bot_login,
-                allowed_reviewers=allowed_reviewers,
-                pr_filter=pr_filter,
-                use_app_auth=use_app_auth,
-                snapshot_only=args.snapshot,
-                dry_run=args.dry_run,
-            )
-            if args.snapshot:
-                log("Snapshot complete; exiting.")
-                return 0
-            if args.once:
-                log(f"Single poll complete (dispatched={dispatched}); exiting.")
-                return 0
-            backoff = max(args.interval, 5)
-        except Exception as exc:
-            log(f"Poll error (retrying in {backoff}s): {exc}")
-            if args.once or args.snapshot:
-                return 1
-            wake_event.wait(timeout=backoff)
+    debounce_secs = max(args.webhook_debounce, 0.0)
+    try:
+        while not stop_event.is_set():
             wake_event.clear()
-            backoff = min(backoff * 2, 300)
-            continue
+            try:
+                dispatched = run_cycle(
+                    owner=owner,
+                    repo=repo,
+                    repo_nwo=args.repo,
+                    workspace=workspace,
+                    state_path=state_path,
+                    bot_login=bot_login,
+                    allowed_reviewers=allowed_reviewers,
+                    pr_filter=pr_filter,
+                    use_app_auth=use_app_auth,
+                    snapshot_only=args.snapshot,
+                    dry_run=args.dry_run,
+                )
+                if args.snapshot:
+                    log("Snapshot complete; exiting.")
+                    return 0
+                if args.once:
+                    log(f"Single poll complete (dispatched={dispatched}); exiting.")
+                    return 0
+                backoff = max(args.interval, 5)
+            except Exception as exc:
+                log(f"Poll error (retrying in {backoff}s): {exc}")
+                if args.once or args.snapshot:
+                    return 1
+                wake_event.wait(timeout=backoff)
+                if stop_event.is_set():
+                    break
+                backoff = min(backoff * 2, 300)
+                continue
 
-        wake_event.wait(timeout=max(args.interval, 5))
-        wake_event.clear()
+            woken = wake_event.wait(timeout=max(args.interval, 5))
+            if stop_event.is_set():
+                break
+            if woken and debounce_secs > 0:
+                stop_event.wait(timeout=debounce_secs)
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+    return 0
 
 
 if __name__ == "__main__":
