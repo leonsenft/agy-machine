@@ -5,20 +5,38 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   validate-and-test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
       - name: Run github-pr-watcher unit & webhook tests
         run: python3 sidecars/github-pr-watcher/test_watcher.py -v
 
+      - name: Lint Python sidecar with ruff
+        if: matrix.python-version == '3.12'
+        run: |
+          python3 -m pip install --disable-pip-version-check ruff
+          ruff check --isolated --select E,F,W,B --ignore E501 sidecars/github-pr-watcher/
+
       - name: Validate plugin manifest, sidecar config, and skills
+        if: matrix.python-version == '3.12'
         run: |
           python3 - <<'PY'
           import json
@@ -58,7 +76,7 @@ jobs:
           if "logo" in manifest:
               assert (root / manifest["logo"]).is_file(), f"Missing logo file: {manifest['logo']}"
 
-          # 2. Validate bundled sidecars
+          # 2. Validate bundled sidecars and cross-check ${VAR} references
           sidecar_files = sorted((root / "sidecars").glob("*/sidecar.json"))
           assert sidecar_files, "Expected at least one bundled sidecar"
           for sf in sidecar_files:
@@ -66,6 +84,17 @@ jobs:
               assert ("command" in sc) ^ ("builtin" in sc), (
                   f"{sf}: exactly one of 'command' or 'builtin' must be set"
               )
+              declared_args = {arg["key"] for arg in sc.get("arguments", []) if "key" in arg}
+              referenced_sections = [
+                  sc.get("args", []),
+                  sc.get("env", {}),
+                  sc.get("agent_permissions", {}),
+              ]
+              referenced_vars = set(
+                  re.findall(r"\$\{([A-Z0-9_]+)\}", json.dumps(referenced_sections))
+              )
+              undeclared = referenced_vars - declared_args
+              assert not undeclared, f"{sf}: undeclared argument reference(s): {sorted(undeclared)}"
 
           # 3. Validate bundled skills
           skill_files = sorted((root / "skills").glob("*/SKILL.md"))
@@ -80,7 +109,12 @@ jobs:
               assert name_match.group(1) == sk.parent.name, (
                   f"{sk}: frontmatter name '{name_match.group(1)}' != dir '{sk.parent.name}'"
               )
-              assert re.search(r"^description:\s*.+", fm, flags=re.MULTILINE), (
+              desc_match = re.search(
+                  r"^description:\s*(?:[>|]-?\s*\n((?:[ \t]+.+\n?)+)|(.+))",
+                  fm,
+                  flags=re.MULTILINE,
+              )
+              assert desc_match and (desc_match.group(1) or desc_match.group(2) or "").strip(), (
                   f"{sk}: missing frontmatter description"
               )
 

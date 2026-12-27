@@ -320,6 +320,143 @@ class WatcherTests(unittest.TestCase):
         )
         self.assertNotIn("cargo", prompt.lower())
 
+    def test_normalize_login_and_workspace_path(self) -> None:
+        self.assertEqual(watcher.normalize_login(" My-Agent-Bot[bot] "), "my-agent-bot")
+        self.assertEqual(watcher.normalize_login("OctoCat"), "octocat")
+        self.assertEqual(watcher.normalize_login(None), "")
+        self.assertEqual(watcher.normalize_login(""), "")
+
+        self.assertEqual(watcher.normalize_workspace_path("/home/user/repo"), "/home/user/repo")
+        self.assertEqual(
+            watcher.normalize_workspace_path("file:///home/user/my%20repo"),
+            "/home/user/my repo",
+        )
+        self.assertEqual(watcher.normalize_workspace_path(None), "")
+
+    def test_summarize_checks_status_context_and_edge_cases(self) -> None:
+        # Missing statusCheckRollup -> NONE
+        pr_no_ci = make_pr()
+        pr_no_ci["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = None
+        self.assertEqual(watcher.summarize_checks(pr_no_ci), ("NONE", []))
+
+        # StatusContext states: PENDING, ERROR, SUCCESS
+        pr_status_pending = make_pr(
+            rollup_state="PENDING",
+            checks=[
+                {
+                    "__typename": "StatusContext",
+                    "context": "ci/build",
+                    "state": "PENDING",
+                    "targetUrl": "https://example.com/p",
+                }
+            ],
+        )
+        self.assertEqual(watcher.summarize_checks(pr_status_pending), ("PENDING", []))
+
+        pr_status_err = make_pr(
+            rollup_state="ERROR",
+            checks=[
+                {
+                    "__typename": "StatusContext",
+                    "context": "ci/build",
+                    "state": "ERROR",
+                    "targetUrl": "https://example.com/e",
+                }
+            ],
+        )
+        st, failed = watcher.summarize_checks(pr_status_err)
+        self.assertEqual(st, "FAILURE")
+        self.assertEqual(failed[0]["name"], "ci/build")
+
+        # NEUTRAL and SKIPPED count as passing; TIMED_OUT counts as failure
+        pr_neutral = make_pr(
+            checks=[
+                {
+                    "__typename": "CheckRun",
+                    "name": "Optional",
+                    "status": "COMPLETED",
+                    "conclusion": "SKIPPED",
+                    "detailsUrl": "https://example.com/s",
+                },
+                {
+                    "__typename": "CheckRun",
+                    "name": "Info",
+                    "status": "COMPLETED",
+                    "conclusion": "NEUTRAL",
+                    "detailsUrl": "https://example.com/n",
+                },
+            ]
+        )
+        self.assertEqual(watcher.summarize_checks(pr_neutral), ("SUCCESS", []))
+
+        pr_timeout = make_pr(
+            checks=[
+                {
+                    "__typename": "CheckRun",
+                    "name": "SlowSuite",
+                    "status": "COMPLETED",
+                    "conclusion": "TIMED_OUT",
+                    "detailsUrl": "https://example.com/t",
+                }
+            ]
+        )
+        st, failed = watcher.summarize_checks(pr_timeout)
+        self.assertEqual(st, "FAILURE")
+        self.assertEqual(failed[0]["conclusion"], "TIMED_OUT")
+
+    def test_snapshot_only_draft_conflicting_and_pr_level_comments(self) -> None:
+        approved = [
+            {
+                "databaseId": 50,
+                "state": "APPROVED",
+                "submittedAt": "2026-12-26T04:00:00Z",
+                "author": {"login": "octocat"},
+                "body": "",
+            }
+        ]
+        # snapshot_only records state without emitting events
+        state = {"prs": {}}
+        pr = make_pr(
+            number=50,
+            reviews=approved,
+            comments=[
+                {
+                    "databaseId": 500,
+                    "author": {"login": "octocat"},
+                    "createdAt": "2026-12-26T03:00:00Z",
+                    "body": "Old comment",
+                }
+            ],
+        )
+        pr_state = watcher.get_pr_state(state, 50)
+        self.assertEqual(
+            watcher.evaluate_pr("main", pr, pr_state, "my-agent-bot", {"octocat"}, snapshot_only=True),
+            [],
+        )
+        self.assertTrue(pr_state["initialized"])
+        self.assertIn(500, pr_state["seen_comment_ids"])
+
+        # New PR-level comment triggers REVIEW_FEEDBACK once
+        pr["comments"]["nodes"].append(
+            {
+                "databaseId": 501,
+                "author": {"login": "octocat"},
+                "createdAt": "2026-12-26T05:00:00Z",
+                "body": "Please add a doc comment",
+            }
+        )
+        events = watcher.evaluate_pr("main", pr, pr_state, "my-agent-bot", {"octocat"})
+        self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
+        self.assertEqual(events[0]["details"]["prComments"][0]["databaseId"], 501)
+
+        # Draft or CONFLICTING PR must not emit READY_TO_MERGE
+        for kwargs in ({"is_draft": True}, {"mergeable": "CONFLICTING"}, {"mergeable": "UNKNOWN"}):
+            pr_blocked = make_pr(number=51, reviews=approved, **kwargs)
+            self.assertEqual(
+                watcher.evaluate_pr("main", pr_blocked, watcher.get_pr_state({"prs": {}}, 51), "my-agent-bot", {"octocat"}),
+                [],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
