@@ -71,7 +71,6 @@
       "read_file(${WORKSPACE})",
       "write_file(${WORKSPACE})",
       "command(gh)",
-      "command(git)",
       "command(jj)"
     ]
   }

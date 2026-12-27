@@ -8,9 +8,9 @@ actionable PR event occurs:
 - REVIEW_FEEDBACK: new review submission, inline review thread comment, or PR
   comment from a repository owner, collaborator, or org member.
 - CI_FAILED: one or more checks on the current head SHA failed/timed out.
-- READY_TO_MERGE: PR targets the default branch, is open/non-draft/mergeable,
-  has approval from a collaborator with push access, 0 unresolved review
-  threads, and green CI.
+- READY_TO_MERGE: PR targets the default branch, is open and non-draft with a
+  clean merge state (`CLEAN`/`HAS_HOOKS`), has approval from a collaborator with
+  push access, 0 unresolved review threads, and green CI.
 
 Conversation continuity:
 - First event for a PR calls `agentapi new-conversation <prompt>` and persists
@@ -647,16 +647,14 @@ def build_agent_prompt(repo: str, workspace: str, pr_events: list[dict[str, Any]
         f"Workspace: `{workspace}`" if workspace else None,
         f"Event(s): {', '.join(event_types)}",
         "",
-        "Follow the repository's `AGENTS.md` / VCS conventions (using `gh app-auth exec --` for bot auth when configured) and the `pr-review-responder` / `pr-lifecycle-watcher` skills:",
     ]
     if "REVIEW_FEEDBACK" in event_types or "CI_FAILED" in event_types:
         lines.append(
-            "- For review comments/questions or CI failures: answer questions inline as the bot, or push targeted `fixup!` / review-round commits on "
-            f"`{head_ref}`, rebase any stacked descendant PR branches, run the repository's formatting/lint/test suite, push updated branches, and reply inline as the bot."
+            f"- For `REVIEW_FEEDBACK` / `CI_FAILED` on PR #{pr_num} (`{head_ref}`): read and follow the `pr-review-responder` skill."
         )
     if "READY_TO_MERGE" in event_types:
         lines.append(
-            f"- PR #{pr_num} is APPROVED with green CI and 0 unresolved threads targeting `{base_ref}`. Re-verify all gates, check for open child PRs targeting `{head_ref}`, squash-merge PR #{pr_num} WITHOUT `--delete-branch` if children exist, retarget child PR(s) to `--base {base_ref}`, delete the merged remote branch, sync `{base_ref}`, rebase any remaining stacked PRs onto `{base_ref}`, re-validate, and push updated branches."
+            f"- For `READY_TO_MERGE` on PR #{pr_num} (`{head_ref}` -> `{base_ref}`): read and follow the `pr-merge` skill."
         )
     lines.extend(
         [

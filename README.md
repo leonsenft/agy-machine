@@ -9,9 +9,10 @@ Built to start with end-to-end **Pull Request lifecycle automation** (watching o
 | Component | Path | Purpose |
 | :--- | :--- | :--- |
 | **Desktop Sidecar** | `sidecars/github-pr-watcher/` | Silent background daemon (stdlib-only Python 3) for the desktop Antigravity App. Listens for signed GitHub webhooks (plus a safety-net GraphQL poll) and invokes `agentapi new-conversation` / `agentapi send-message` only when actionable events arrive. |
-| **Issue Handoff Skill** | `skills/github-issue-handoff/` | Implement a GitHub issue or Projects v2 item, validate against the repo's CI suite, and open single-commit or stacked PRs (`jj` or `git`). |
-| **PR Review Responder Skill** | `skills/pr-review-responder/` | Inspect inline review threads & failing CI logs, push `fixup!` commits, rebase stacked PRs, re-validate, and reply inline as the bot. |
-| **PR Lifecycle Watcher Skill** | `skills/pr-lifecycle-watcher/` | Event-handling runbook for `REVIEW_FEEDBACK`, `CI_FAILED`, and `READY_TO_MERGE` (including stacked-safe squash-merging that retargets child PRs before deleting merged branches). |
+| **Issue Handoff Skill** | `skills/github-issue-handoff/` | Implement a GitHub issue or Projects v2 item, validate against the repo's CI suite, and open single-commit or stacked PRs with `jj`. |
+| **PR Review Responder Skill** | `skills/pr-review-responder/` | Inspect inline review threads & failing CI logs (including sidecar `REVIEW_FEEDBACK` / `CI_FAILED` events), push `fixup!` commits, rebase stacked PRs, re-validate, and reply inline as the bot. |
+| **PR Merge Skill** | `skills/pr-merge/` | Re-verify approval, CI, and thread gates (manual or sidecar `READY_TO_MERGE`), execute stacked-safe squash-merges into the default branch, and retarget/rebase open child PRs. |
+| **Shared VCS & Auth Reference** | `references/github-vcs.md` | Shared `jj`, `gh-app-auth` bot authentication, syncing, local CI validation, and push conventions referenced by all skills. |
 
 ## Architecture
 
@@ -34,12 +35,13 @@ GitHub App Webhook ──► Cloudflare Named Tunnel ──► 127.0.0.1:8787 (w
 - **Stacked-PR safe**:
   - Ignores superseded `CANCELLED` / `STALE` CI checks from stacked pushes (never triggers false `CI_FAILED` and never counts as `SUCCESS`).
   - Never auto-merges a stacked child PR (`baseRefName != defaultBranch`).
-  - Retargets open child PRs to the default branch before deleting a merged parent branch so GitHub does not auto-close children.
+  - Retargets and rebases open child PRs onto the default branch after squash-merging a parent PR.
 
 ## Prerequisites
 
 - **Desktop Antigravity App** (sidecars run in the desktop Antigravity App; skills also work in `agy` CLI).
 - **Python 3.10+** (standard library only — no `pip install` needed).
+- **Jujutsu (`jj`)** initialized in your target repository checkout.
 - **GitHub CLI (`gh`)** authenticated for your target repository.
 - *(Optional, recommended)* **[`AmadeusITGroup/gh-app-auth`](https://github.com/AmadeusITGroup/gh-app-auth)** configured for a personal GitHub App so the agent authors commits, PRs, and review replies as `<your-bot>[bot]` (automatically detected by `watcher.py`).
 - *(Optional, for instant push)* **`cloudflared`** with a free Cloudflare Named Tunnel on a domain you own.
@@ -70,7 +72,7 @@ Because the bundled sidecar declares setup arguments and scoped `agent_permissio
    - `WEBHOOK_PORT`: Local HTTP port for signed GitHub webhooks (default `8787`; set `0` to disable webhook listener and use polling only).
    - `GITHUB_WEBHOOK_SECRET`: Shared HMAC secret (e.g. `openssl rand -hex 32`) matching your GitHub App Webhook secret.
    - `POLL_INTERVAL_SECS`: Safety-net GraphQL poll interval in seconds (default `300`).
-4. Review the scoped **Agent Permissions** (`read_file`, `write_file` limited to `${WORKSPACE}`, plus `gh`, `git`, `jj`) and click **Enable**.
+4. Review the scoped **Agent Permissions** (`read_file`, `write_file` limited to `${WORKSPACE}`, plus `gh`, `jj`) and click **Enable**.
 
 Antigravity stores your argument values privately in `~/.gemini/config/config.json` — no secrets are ever stored in this repository.
 
