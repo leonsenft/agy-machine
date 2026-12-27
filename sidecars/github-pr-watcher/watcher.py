@@ -87,6 +87,11 @@ query($owner: String!, $repo: String!) {
             isResolved
             path
             line
+            rootComments: comments(first: 1) {
+              nodes {
+                databaseId
+              }
+            }
             comments(last: 30) {
               nodes {
                 id
@@ -130,6 +135,7 @@ FAILING_CONCLUSIONS = {
 }
 FAILING_STATUS_STATES = {"FAILURE", "ERROR"}
 PENDING_STATUS_STATES = {"EXPECTED", "PENDING"}
+MERGEABLE_STATE_STATUSES = {"CLEAN", "HAS_HOOKS"}
 WAKE_WEBHOOK_EVENTS = {
     "pull_request",
     "pull_request_review",
@@ -239,7 +245,8 @@ def get_pr_state(state: dict[str, Any], pr_number: int) -> dict[str, Any]:
             "initialized": False,
             "conversation_id": None,
             "seen_review_ids": [],
-            "seen_comment_ids": [],
+            "seen_review_comment_ids": [],
+            "seen_issue_comment_ids": [],
             "reported_ci_failure_shas": [],
             "reported_merge_ready_shas": [],
         }
@@ -293,10 +300,10 @@ def summarize_checks(pr: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
                 passed += 1
             else:
                 cancelled = True
-    if failed:
-        return "FAILURE", failed
     if pending:
         return "PENDING", []
+    if failed:
+        return "FAILURE", failed
     if cancelled:
         return "CANCELLED", []
     if passed > 0 or (rollup.get("state") or "").upper() == "SUCCESS":
@@ -350,10 +357,20 @@ def evaluate_pr(
         "headRefOid": head_oid,
     }
 
-    seen_reviews = set(pr_state["seen_review_ids"])
-    seen_comments = set(pr_state["seen_comment_ids"])
-    reported_ci_shas = set(pr_state["reported_ci_failure_shas"])
-    reported_merge_shas = set(pr_state["reported_merge_ready_shas"])
+    seen_reviews = set(pr_state.get("seen_review_ids") or [])
+    legacy_seen_comments = set(pr_state.get("seen_comment_ids") or [])
+    seen_review_comments = set(
+        pr_state["seen_review_comment_ids"]
+        if "seen_review_comment_ids" in pr_state
+        else legacy_seen_comments
+    )
+    seen_issue_comments = set(
+        pr_state["seen_issue_comment_ids"]
+        if "seen_issue_comment_ids" in pr_state
+        else legacy_seen_comments
+    )
+    reported_ci_shas = set(pr_state.get("reported_ci_failure_shas") or [])
+    reported_merge_shas = set(pr_state.get("reported_merge_ready_shas") or [])
     initialized = bool(pr_state.get("initialized"))
 
     def is_human_allowed(login: str | None) -> bool:
@@ -392,20 +409,25 @@ def evaluate_pr(
 
     new_thread_comments: list[dict[str, Any]] = []
     unresolved_count = 0
-    all_comment_ids: set[int] = set()
+    all_review_comment_ids: set[int] = set()
     for thread in (pr.get("reviewThreads") or {}).get("nodes") or []:
         is_resolved = bool(thread.get("isResolved"))
         if not is_resolved:
             unresolved_count += 1
         t_comments = (thread.get("comments") or {}).get("nodes") or []
-        root_db_id = t_comments[0].get("databaseId") if t_comments else None
+        root_nodes = (thread.get("rootComments") or {}).get("nodes") or []
+        root_db_id = (
+            root_nodes[0].get("databaseId")
+            if root_nodes
+            else (t_comments[0].get("databaseId") if t_comments else None)
+        )
         for idx, c in enumerate(t_comments):
             db_id = c.get("databaseId")
             if db_id is None:
                 continue
             db_id = int(db_id)
-            all_comment_ids.add(db_id)
-            if db_id in seen_comments:
+            all_review_comment_ids.add(db_id)
+            if db_id in seen_review_comments:
                 continue
             author = (c.get("author") or {}).get("login")
             if not is_human_allowed(author):
@@ -426,14 +448,15 @@ def evaluate_pr(
             )
 
     new_pr_comments: list[dict[str, Any]] = []
+    all_issue_comment_ids: set[int] = set()
     pr_comments = (pr.get("comments") or {}).get("nodes") or []
     for idx, c in enumerate(pr_comments):
         db_id = c.get("databaseId")
         if db_id is None:
             continue
         db_id = int(db_id)
-        all_comment_ids.add(db_id)
-        if db_id in seen_comments:
+        all_issue_comment_ids.add(db_id)
+        if db_id in seen_issue_comments:
             continue
         author = (c.get("author") or {}).get("login")
         if not is_human_allowed(author):
@@ -455,6 +478,8 @@ def evaluate_pr(
     ci_state, failed_checks = summarize_checks(pr)
     approved, approvers = is_approved_by_allowed(pr, bot_login, allowed_reviewers)
     mergeable = (pr.get("mergeable") or "").upper()
+    merge_state_status = (pr.get("mergeStateStatus") or "").upper()
+    merge_state_ok = not merge_state_status or merge_state_status in MERGEABLE_STATE_STATUSES
     is_draft = bool(pr.get("isDraft"))
     targets_default = pr.get("baseRefName") == default_branch
 
@@ -495,6 +520,8 @@ def evaluate_pr(
             and unresolved_count == 0
             and ci_state == "SUCCESS"
             and mergeable == "MERGEABLE"
+            and merge_state_ok
+            and not feedback_reviews
             and not new_thread_comments
             and not new_pr_comments
             and not any(r["state"] == "CHANGES_REQUESTED" for r in actionable_reviews)
@@ -517,7 +544,8 @@ def evaluate_pr(
 
     pr_state["initialized"] = True
     pr_state["seen_review_ids"] = sorted(seen_reviews | all_review_ids)
-    pr_state["seen_comment_ids"] = sorted(seen_comments | all_comment_ids)
+    pr_state["seen_review_comment_ids"] = sorted(seen_review_comments | all_review_comment_ids)
+    pr_state["seen_issue_comment_ids"] = sorted(seen_issue_comments | all_issue_comment_ids)
     pr_state["reported_ci_failure_shas"] = sorted(reported_ci_shas)
     pr_state["reported_merge_ready_shas"] = sorted(reported_merge_shas)
     return events
