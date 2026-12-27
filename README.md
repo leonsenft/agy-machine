@@ -1,0 +1,130 @@
+# Antigravity Machine
+
+An autonomous GitHub workflow plugin for **Google Antigravity** (App & CLI) that runs on your existing Antigravity subscription — **0 LLM tokens and 0 chat noise while idle**.
+
+Built to start with end-to-end **Pull Request lifecycle automation** (watching open PRs, addressing review feedback & CI failures with `fixup!` commits, and stacked-safe squash-merging on approval) and designed to grow into **proactive issue/task automation** through the same GitHub App webhook listener.
+
+## What's Included
+
+| Component | Path | Purpose |
+| :--- | :--- | :--- |
+| **Desktop Sidecar** | `sidecars/github-pr-watcher/` | Silent background daemon (stdlib-only Python 3) for the desktop Antigravity App. Listens for signed GitHub webhooks (plus a safety-net GraphQL poll) and invokes `agentapi new-conversation` / `agentapi send-message` only when actionable events arrive. |
+| **Issue Handoff Skill** | `skills/github-issue-handoff/` | Implement a GitHub issue or Projects v2 item, validate against the repo's CI suite, and open single-commit or stacked PRs (`jj` or `git`). |
+| **PR Review Responder Skill** | `skills/pr-review-responder/` | Inspect inline review threads & failing CI logs, push `fixup!` commits, rebase stacked PRs, re-validate, and reply inline as the bot. |
+| **PR Lifecycle Watcher Skill** | `skills/pr-lifecycle-watcher/` | Event-handling runbook for `REVIEW_FEEDBACK`, `CI_FAILED`, and `READY_TO_MERGE` (including stacked-safe squash-merging that retargets child PRs before deleting merged branches). |
+
+## Architecture
+
+```text
+GitHub App Webhook ──► Cloudflare Named Tunnel ──► 127.0.0.1:8787 (watcher.py)
+                                                          │
+                              (5-min safety-net poll) ◄───┘
+                                                          │
+                                 only on real event       ▼
+                            (0 tokens while idle)   agentapi new-conversation /
+                                                    agentapi send-message
+                                                          │
+                                                          ▼
+                                             Antigravity App Agent
+                                     (fixup! commits, replies, squash-merge)
+```
+
+- **Silent while idle**: `watcher.py` runs as an Antigravity App sidecar (`restart_policy: "always"`). No agent session is created or woken until an allowed reviewer comments, CI fails, or a PR becomes merge-ready.
+- **Per-PR conversation continuity**: Persists each PR's `conversation_id` in `$ANTIGRAVITY_EXECUTABLE_DATA_DIR/state.json` so follow-up review rounds resume the same conversation (`agentapi send-message`), falling back cleanly to `new-conversation` if archived.
+- **Stacked-PR safe**:
+  - Ignores superseded `CANCELLED` / `STALE` CI checks from stacked pushes (never triggers false `CI_FAILED` and never counts as `SUCCESS`).
+  - Never auto-merges a stacked child PR (`baseRefName != defaultBranch`).
+  - Retargets open child PRs to the default branch before deleting a merged parent branch so GitHub does not auto-close children.
+
+## Prerequisites
+
+- **Desktop Antigravity App** (sidecars run in the desktop Antigravity App; skills also work in `agy` CLI).
+- **Python 3.10+** (standard library only — no `pip install` needed).
+- **GitHub CLI (`gh`)** authenticated for your target repository.
+- *(Optional, recommended)* **[`AmadeusITGroup/gh-app-auth`](https://github.com/AmadeusITGroup/gh-app-auth)** configured for a personal GitHub App so the agent authors commits, PRs, and review replies as `<your-bot>[bot]` (automatically detected by `watcher.py`).
+- *(Optional, for instant push)* **`cloudflared`** with a free Cloudflare Named Tunnel on a domain you own.
+
+## Quick Start
+
+### 1. Install the Plugin
+
+Clone the repo and install it with the Antigravity CLI:
+
+```bash
+git clone https://github.com/leonsenft/agy-machine.git
+agy plugin install ./agy-machine
+```
+
+*(Alternatively, copy or symlink the repository into `~/.gemini/config/plugins/agy-machine`.)*
+
+### 2. Configure & Enable in the Antigravity App
+
+Because the bundled sidecar declares setup arguments and scoped `agent_permissions`, Antigravity installs the plugin in a **Disabled** state until you review and enable it:
+
+1. Open the desktop **Antigravity App** → **Plugins** → **Installed**.
+2. Click **More actions (`⋮`)** on **Antigravity Machine** → **Enable**.
+3. Fill in the **Set Up** dialog for **GitHub PR Watcher**:
+   - `WORKSPACE`: Select your local repository checkout folder.
+   - `REPO`: Target repository in `owner/repo` format.
+   - `BOT_LOGIN`: Your GitHub App bot login (e.g., `my-agent-bot` — `[bot]` suffix is normalized automatically; leave blank if not using a bot account).
+   - `ALLOWED_REVIEWERS`: Comma-separated GitHub logins allowed to trigger review responses and auto-merges (prevents untrusted comments from triggering the agent).
+   - `WEBHOOK_PORT`: Local HTTP port for signed GitHub webhooks (default `8787`; set `0` to disable webhook listener and use polling only).
+   - `GITHUB_WEBHOOK_SECRET`: Shared HMAC secret (e.g. `openssl rand -hex 32`) matching your GitHub App Webhook secret.
+   - `POLL_INTERVAL_SECS`: Safety-net GraphQL poll interval in seconds (default `300`).
+4. Review the scoped **Agent Permissions** (`read_file`, `write_file` limited to `${WORKSPACE}`, plus `gh`, `git`, `jj`) and click **Enable**.
+
+Antigravity stores your argument values privately in `~/.gemini/config/config.json` — no secrets are ever stored in this repository.
+
+### 3. Optional: Instant Push Webhooks via Cloudflare Named Tunnel
+
+If you own a domain on Cloudflare, you can receive instant GitHub webhooks without opening router ports or paying for hosting (Cloudflare Zero Trust Named Tunnels store their ingress rules in Cloudflare's cloud):
+
+1. In **Cloudflare Zero Trust Dashboard** → **Networks** → **Tunnels** → **Create a tunnel** → **Cloudflared**.
+2. Add a **Public Hostname** route:
+   - Hostname: `gh-webhooks.<your-domain>`
+   - Service: `http://127.0.0.1:8787`
+3. Install `cloudflared` on your desktop and register the tunnel connector using the single token command shown by Cloudflare (e.g., `cloudflared service install <TOKEN>`).
+4. In your **GitHub App Settings** → **Webhook**:
+   - Enable **Active**
+   - **Webhook URL**: `https://gh-webhooks.<your-domain>/`
+   - **Secret**: Same secret entered in `GITHUB_WEBHOOK_SECRET`
+   - Subscribe to events: `Pull request`, `Pull request review`, `Pull request review comment`, `Issue comment`, `Check suite`, `Check run`, `Workflow run`
+5. Verify end-to-end reachability:
+   ```bash
+   curl -fsS https://gh-webhooks.<your-domain>/health
+   # {"status":"ok"}
+   ```
+
+## Local Validation & Testing
+
+Run the sidecar unit and loopback HTTP webhook tests:
+
+```bash
+python3 sidecars/github-pr-watcher/test_watcher.py -v
+```
+
+Run a safe read-only dry run against a real repository without calling `agentapi`:
+
+```bash
+python3 sidecars/github-pr-watcher/watcher.py \
+  --repo owner/repo \
+  --bot-login my-agent-bot \
+  --allowed-reviewers owner \
+  --state-file /tmp/pr-watcher-test.json \
+  --once --dry-run
+```
+
+Validate the Antigravity plugin package locally (requires `agy` CLI):
+
+```bash
+agy plugin validate --strict .
+```
+
+## Roadmap
+
+- **Proactive issue & label automation**: Route `issues` / `issue_comment` webhooks (e.g., an `agent:ready` label) through the same GitHub App webhook listener, toggled via sidecar configuration arguments.
+- **Multi-repository routing**: Map multiple repositories to their local workspaces from a single sidecar instance.
+
+## License
+
+[MIT](./LICENSE)

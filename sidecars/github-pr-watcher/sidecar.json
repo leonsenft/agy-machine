@@ -1,0 +1,87 @@
+{
+  "display_name": "GitHub PR Watcher",
+  "description": "Silently watches open GitHub PRs and wakes an Antigravity agent via agentapi only when review feedback, CI failures, or merge-ready approvals arrive.",
+  "command": "python3",
+  "args": [
+    "watcher.py",
+    "--repo",
+    "${REPO}",
+    "--bot-login",
+    "${BOT_LOGIN}",
+    "--allowed-reviewers",
+    "${ALLOWED_REVIEWERS}",
+    "--interval",
+    "${POLL_INTERVAL_SECS}",
+    "--webhook-port",
+    "${WEBHOOK_PORT}",
+    "--workspace",
+    "${WORKSPACE}"
+  ],
+  "env": {
+    "GITHUB_WEBHOOK_SECRET": "${GITHUB_WEBHOOK_SECRET}"
+  },
+  "restart_policy": "always",
+  "arguments": [
+    {
+      "key": "WORKSPACE",
+      "description": "Local checkout directory of the repository (used by spawned agent conversations).",
+      "workspace_arg": {}
+    },
+    {
+      "key": "REPO",
+      "description": "GitHub repository in owner/repo format.",
+      "string_arg": {
+        "placeholder": "owner/repo"
+      }
+    },
+    {
+      "key": "BOT_LOGIN",
+      "description": "GitHub App bot login to ignore when detecting human feedback (with or without [bot]).",
+      "string_arg": {
+        "placeholder": "my-agent-bot"
+      }
+    },
+    {
+      "key": "ALLOWED_REVIEWERS",
+      "description": "Comma-separated GitHub logins allowed to trigger review responses and auto-merges.",
+      "string_arg": {
+        "placeholder": "owner1,owner2"
+      }
+    },
+    {
+      "key": "WEBHOOK_PORT",
+      "description": "Local HTTP port exposed via Cloudflare Named Tunnel (set 0 to disable webhook listener).",
+      "string_arg": {
+        "default_value": "8787",
+        "placeholder": "8787"
+      }
+    },
+    {
+      "key": "GITHUB_WEBHOOK_SECRET",
+      "description": "Shared HMAC secret configured in your GitHub App Webhook settings.",
+      "string_arg": {
+        "placeholder": "openssl rand -hex 32"
+      }
+    },
+    {
+      "key": "POLL_INTERVAL_SECS",
+      "description": "Fallback safety-net GraphQL poll interval in seconds (handles webhooks missed while offline).",
+      "string_arg": {
+        "default_value": "300",
+        "placeholder": "300"
+      }
+    }
+  ],
+  "agent_permissions": {
+    "workspace_uris": [
+      "${WORKSPACE}"
+    ],
+    "access_grants": [
+      "read_file(${WORKSPACE})",
+      "write_file(${WORKSPACE})",
+      "command(gh)",
+      "command(git)",
+      "command(jj)"
+    ]
+  }
+}

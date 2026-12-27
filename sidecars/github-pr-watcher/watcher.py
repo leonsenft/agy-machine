@@ -1,0 +1,835 @@
+#!/usr/bin/env python3
+"""Antigravity Desktop App Sidecar: Silent GitHub PR Lifecycle Watcher.
+
+Runs silently alongside the desktop Antigravity App (0 LLM tokens and 0 chat
+messages while idle) and dispatches to Antigravity via `agentapi` ONLY when an
+actionable PR event occurs:
+
+- REVIEW_FEEDBACK: new review submission, inline review thread comment, or PR
+  comment from an allowed human reviewer.
+- CI_FAILED: one or more checks on the current head SHA failed/timed out.
+- READY_TO_MERGE: PR targets the default branch, is open/non-draft/mergeable,
+  has approval from an allowed reviewer, 0 unresolved review threads, and green CI.
+
+Conversation continuity:
+- First event for a PR calls `agentapi new-conversation <prompt>` and persists
+  the returned conversation ID in `$ANTIGRAVITY_EXECUTABLE_DATA_DIR/state.json`.
+- Subsequent events for the same PR call `agentapi send-message <conv_id> <prompt>`
+  (falling back to `new-conversation` if the conversation was archived/deleted).
+
+Trigger modes:
+- Default: silent GraphQL polling every `--interval` seconds (zero extra infra).
+- Optional push mode (`--webhook-port 8787`): also listens for signed GitHub
+  webhooks (`X-Hub-Signature-256` with `$GITHUB_WEBHOOK_SECRET`) to wake the
+  sync loop immediately on `pull_request_review`, `pull_request_review_comment`,
+  `issue_comment`, `check_suite`, or `workflow_run`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import http.server
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+OPEN_PRS_QUERY = """
+query($owner: String!, $repo: String!) {
+  repository(owner: $owner, name: $repo) {
+    defaultBranchRef { name }
+    pullRequests(states: OPEN, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes {
+        number
+        title
+        url
+        state
+        isDraft
+        baseRefName
+        headRefName
+        headRefOid
+        mergeable
+        mergeStateStatus
+        reviewDecision
+        updatedAt
+        reviews(last: 30) {
+          nodes {
+            id
+            databaseId
+            state
+            submittedAt
+            author { login }
+            body
+          }
+        }
+        comments(last: 30) {
+          nodes {
+            id
+            databaseId
+            createdAt
+            updatedAt
+            author { login }
+            body
+          }
+        }
+        reviewThreads(first: 100) {
+          nodes {
+            id
+            isResolved
+            path
+            line
+            comments(last: 30) {
+              nodes {
+                id
+                databaseId
+                createdAt
+                updatedAt
+                author { login }
+                body
+              }
+            }
+          }
+        }
+        commits(last: 1) {
+          nodes {
+            commit {
+              oid
+              statusCheckRollup {
+                state
+                contexts(first: 50) {
+                  nodes {
+                    __typename
+                    ... on CheckRun { name status conclusion detailsUrl }
+                    ... on StatusContext { context state targetUrl }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+""".strip()
+
+FAILING_CONCLUSIONS = {
+    "FAILURE",
+    "TIMED_OUT",
+    "ACTION_REQUIRED",
+    "STARTUP_FAILURE",
+}
+FAILING_STATUS_STATES = {"FAILURE", "ERROR"}
+PENDING_STATUS_STATES = {"EXPECTED", "PENDING"}
+WAKE_WEBHOOK_EVENTS = {
+    "pull_request",
+    "pull_request_review",
+    "pull_request_review_comment",
+    "issue_comment",
+    "check_suite",
+    "check_run",
+    "workflow_run",
+}
+
+
+def log(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    print(f"[{ts}] [pr-watcher] {msg}", file=sys.stderr, flush=True)
+
+
+def normalize_login(login: str | None) -> str:
+    if not login:
+        return ""
+    login = login.strip().lower()
+    if login.endswith("[bot]"):
+        login = login[:-5]
+    return login
+
+
+def normalize_workspace_path(raw: str | None) -> str:
+    if not raw:
+        return ""
+    if raw.startswith("file://"):
+        parsed = urllib.parse.urlparse(raw)
+        path = urllib.parse.unquote(parsed.path)
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:", path):
+            path = path[1:]
+        return path
+    return raw
+
+
+def has_gh_app_auth() -> bool:
+    if not shutil.which("gh"):
+        return False
+    try:
+        proc = subprocess.run(
+            ["gh", "app-auth", "list"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        return proc.returncode == 0 and "No GitHub Apps configured" not in proc.stdout
+    except Exception:
+        return False
+
+
+def fetch_open_prs(owner: str, repo: str, use_app_auth: bool) -> tuple[str, list[dict[str, Any]]]:
+    cmd = (["gh", "app-auth", "exec", "--"] if use_app_auth else []) + [
+        "gh",
+        "api",
+        "graphql",
+        "-f",
+        f"query={OPEN_PRS_QUERY}",
+        "-f",
+        f"owner={owner}",
+        "-f",
+        f"repo={repo}",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"gh api graphql failed (exit {proc.returncode}): "
+            f"{proc.stderr.strip() or proc.stdout.strip()}"
+        )
+    data = json.loads(proc.stdout)
+    repo_data = data["data"]["repository"]
+    default_branch = (repo_data.get("defaultBranchRef") or {}).get("name") or "main"
+    prs = (repo_data.get("pullRequests") or {}).get("nodes") or []
+    return default_branch, prs
+
+
+def default_state_file() -> Path:
+    data_dir = os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR")
+    if data_dir:
+        return Path(data_dir) / "state.json"
+    return Path.home() / ".gemini" / "antigravity" / "sidecar_data" / "github-pr-watcher" / "data" / "state.json"
+
+
+def load_state(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {"prs": {}}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"prs": {}}
+
+
+def save_state(path: Path, state: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def get_pr_state(state: dict[str, Any], pr_number: int) -> dict[str, Any]:
+    prs = state.setdefault("prs", {})
+    key = str(pr_number)
+    if key not in prs:
+        prs[key] = {
+            "initialized": False,
+            "conversation_id": None,
+            "seen_review_ids": [],
+            "seen_comment_ids": [],
+            "reported_ci_failure_shas": [],
+            "reported_merge_ready_shas": [],
+        }
+    return prs[key]
+
+
+def summarize_checks(pr: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+    commit_nodes = (pr.get("commits") or {}).get("nodes") or []
+    if not commit_nodes:
+        return "UNKNOWN", []
+    rollup = (commit_nodes[-1].get("commit") or {}).get("statusCheckRollup")
+    if not rollup:
+        return "NONE", []
+    contexts = (rollup.get("contexts") or {}).get("nodes") or []
+    failed: list[dict[str, Any]] = []
+    pending = False
+    cancelled = False
+    passed = 0
+    for ctx in contexts:
+        typename = ctx.get("__typename")
+        if typename == "CheckRun":
+            status = (ctx.get("status") or "").upper()
+            conclusion = (ctx.get("conclusion") or "").upper()
+            if status != "COMPLETED":
+                pending = True
+            elif conclusion in FAILING_CONCLUSIONS:
+                failed.append(
+                    {
+                        "name": ctx.get("name"),
+                        "conclusion": conclusion,
+                        "url": ctx.get("detailsUrl"),
+                    }
+                )
+            elif conclusion in {"SUCCESS", "NEUTRAL", "SKIPPED"}:
+                passed += 1
+            else:
+                cancelled = True
+        elif typename == "StatusContext":
+            st = (ctx.get("state") or "").upper()
+            if st in PENDING_STATUS_STATES:
+                pending = True
+            elif st in FAILING_STATUS_STATES:
+                failed.append(
+                    {
+                        "name": ctx.get("context"),
+                        "conclusion": st,
+                        "url": ctx.get("targetUrl"),
+                    }
+                )
+            elif st == "SUCCESS":
+                passed += 1
+            else:
+                cancelled = True
+    if failed:
+        return "FAILURE", failed
+    if pending:
+        return "PENDING", []
+    if cancelled:
+        return "CANCELLED", []
+    if passed > 0 or (rollup.get("state") or "").upper() == "SUCCESS":
+        return "SUCCESS", []
+    return (rollup.get("state") or "UNKNOWN").upper(), []
+
+
+def is_approved_by_allowed(
+    pr: dict[str, Any],
+    bot_login: str,
+    allowed_reviewers: set[str],
+) -> tuple[bool, list[str]]:
+    latest_decisive: dict[str, str] = {}
+    for rev in (pr.get("reviews") or {}).get("nodes") or []:
+        author = normalize_login((rev.get("author") or {}).get("login"))
+        if not author or author == bot_login:
+            continue
+        if allowed_reviewers and author not in allowed_reviewers:
+            continue
+        st = (rev.get("state") or "").upper()
+        if st in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+            latest_decisive[author] = st
+
+    approvers = [u for u, st in latest_decisive.items() if st == "APPROVED"]
+    has_changes_requested = any(st == "CHANGES_REQUESTED" for st in latest_decisive.values())
+    review_decision = (pr.get("reviewDecision") or "").upper()
+    if review_decision == "CHANGES_REQUESTED" or has_changes_requested:
+        return False, approvers
+    if review_decision == "APPROVED" or bool(approvers):
+        return True, approvers
+    return False, []
+
+
+def evaluate_pr(
+    default_branch: str,
+    pr: dict[str, Any],
+    pr_state: dict[str, Any],
+    bot_login: str,
+    allowed_reviewers: set[str],
+    snapshot_only: bool = False,
+) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    pr_number = int(pr["number"])
+    head_oid = pr.get("headRefOid") or ""
+    base_meta = {
+        "pr": pr_number,
+        "title": pr.get("title"),
+        "url": pr.get("url"),
+        "baseRefName": pr.get("baseRefName"),
+        "headRefName": pr.get("headRefName"),
+        "headRefOid": head_oid,
+    }
+
+    seen_reviews = set(pr_state["seen_review_ids"])
+    seen_comments = set(pr_state["seen_comment_ids"])
+    reported_ci_shas = set(pr_state["reported_ci_failure_shas"])
+    reported_merge_shas = set(pr_state["reported_merge_ready_shas"])
+    initialized = bool(pr_state.get("initialized"))
+
+    def is_human_allowed(login: str | None) -> bool:
+        norm = normalize_login(login)
+        if not norm or norm == bot_login:
+            return False
+        if allowed_reviewers and norm not in allowed_reviewers:
+            return False
+        return True
+
+    new_reviews: list[dict[str, Any]] = []
+    all_review_ids: set[int] = set()
+    for rev in (pr.get("reviews") or {}).get("nodes") or []:
+        db_id = rev.get("databaseId")
+        if db_id is None:
+            continue
+        db_id = int(db_id)
+        all_review_ids.add(db_id)
+        if db_id in seen_reviews:
+            continue
+        author = (rev.get("author") or {}).get("login")
+        rev_state = (rev.get("state") or "").upper()
+        body = (rev.get("body") or "").strip()
+        if is_human_allowed(author) and (
+            rev_state in {"CHANGES_REQUESTED", "APPROVED"} or bool(body)
+        ):
+            new_reviews.append(
+                {
+                    "databaseId": db_id,
+                    "author": author,
+                    "state": rev_state,
+                    "submittedAt": rev.get("submittedAt"),
+                    "body": body,
+                }
+            )
+
+    new_thread_comments: list[dict[str, Any]] = []
+    unresolved_count = 0
+    all_comment_ids: set[int] = set()
+    for thread in (pr.get("reviewThreads") or {}).get("nodes") or []:
+        is_resolved = bool(thread.get("isResolved"))
+        if not is_resolved:
+            unresolved_count += 1
+        t_comments = (thread.get("comments") or {}).get("nodes") or []
+        root_db_id = t_comments[0].get("databaseId") if t_comments else None
+        for idx, c in enumerate(t_comments):
+            db_id = c.get("databaseId")
+            if db_id is None:
+                continue
+            db_id = int(db_id)
+            all_comment_ids.add(db_id)
+            if db_id in seen_comments:
+                continue
+            author = (c.get("author") or {}).get("login")
+            if not is_human_allowed(author):
+                continue
+            if not initialized and (is_resolved or idx != len(t_comments) - 1):
+                continue
+            new_thread_comments.append(
+                {
+                    "threadId": thread.get("id"),
+                    "rootCommentId": root_db_id,
+                    "databaseId": db_id,
+                    "path": thread.get("path"),
+                    "line": thread.get("line"),
+                    "author": author,
+                    "createdAt": c.get("createdAt"),
+                    "body": (c.get("body") or "").strip(),
+                }
+            )
+
+    new_pr_comments: list[dict[str, Any]] = []
+    pr_comments = (pr.get("comments") or {}).get("nodes") or []
+    for idx, c in enumerate(pr_comments):
+        db_id = c.get("databaseId")
+        if db_id is None:
+            continue
+        db_id = int(db_id)
+        all_comment_ids.add(db_id)
+        if db_id in seen_comments:
+            continue
+        author = (c.get("author") or {}).get("login")
+        if not is_human_allowed(author):
+            continue
+        if not initialized and idx != len(pr_comments) - 1:
+            continue
+        new_pr_comments.append(
+            {
+                "databaseId": db_id,
+                "author": author,
+                "createdAt": c.get("createdAt"),
+                "body": (c.get("body") or "").strip(),
+            }
+        )
+
+    actionable_reviews = [
+        r for r in new_reviews if initialized or r["state"] == "CHANGES_REQUESTED"
+    ]
+    ci_state, failed_checks = summarize_checks(pr)
+    approved, approvers = is_approved_by_allowed(pr, bot_login, allowed_reviewers)
+    mergeable = (pr.get("mergeable") or "").upper()
+    is_draft = bool(pr.get("isDraft"))
+    targets_default = pr.get("baseRefName") == default_branch
+
+    if not snapshot_only:
+        feedback_reviews = [
+            r
+            for r in actionable_reviews
+            if r["state"] == "CHANGES_REQUESTED" or bool(r["body"])
+        ]
+        if feedback_reviews or new_thread_comments or new_pr_comments:
+            events.append(
+                {
+                    **base_meta,
+                    "type": "REVIEW_FEEDBACK",
+                    "details": {
+                        "reviews": feedback_reviews,
+                        "threadComments": new_thread_comments,
+                        "prComments": new_pr_comments,
+                        "unresolvedThreads": unresolved_count,
+                    },
+                }
+            )
+
+        if ci_state == "FAILURE" and head_oid and head_oid not in reported_ci_shas:
+            reported_ci_shas.add(head_oid)
+            events.append(
+                {
+                    **base_meta,
+                    "type": "CI_FAILED",
+                    "details": {"failedChecks": failed_checks},
+                }
+            )
+
+        ready_to_merge = (
+            targets_default
+            and not is_draft
+            and approved
+            and unresolved_count == 0
+            and ci_state == "SUCCESS"
+            and mergeable == "MERGEABLE"
+            and not new_thread_comments
+            and not new_pr_comments
+            and not any(r["state"] == "CHANGES_REQUESTED" for r in actionable_reviews)
+        )
+        if ready_to_merge and head_oid and head_oid not in reported_merge_shas:
+            reported_merge_shas.add(head_oid)
+            events.append(
+                {
+                    **base_meta,
+                    "type": "READY_TO_MERGE",
+                    "details": {
+                        "approvers": approvers,
+                        "ciState": ci_state,
+                        "mergeable": mergeable,
+                        "mergeStateStatus": pr.get("mergeStateStatus"),
+                        "unresolvedThreads": unresolved_count,
+                    },
+                }
+            )
+
+    pr_state["initialized"] = True
+    pr_state["seen_review_ids"] = sorted(seen_reviews | all_review_ids)
+    pr_state["seen_comment_ids"] = sorted(seen_comments | all_comment_ids)
+    pr_state["reported_ci_failure_shas"] = sorted(reported_ci_shas)
+    pr_state["reported_merge_ready_shas"] = sorted(reported_merge_shas)
+    return events
+
+
+def parse_conversation_id(stdout: str) -> str | None:
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    # Try JSON output first
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            for key in ("conversation_id", "conversationId", "id"):
+                val = parsed.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        elif isinstance(parsed, str) and parsed.strip():
+            return parsed.strip()
+    except Exception:
+        pass
+    # Fallback: single token or last non-empty line containing an ID
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) == 1 and " " not in lines[0]:
+        return lines[0]
+    match = re.search(
+        r"(?:conversation[_ -]?id\s*[:=]\s*|\b)([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b",
+        text,
+    )
+    return match.group(1) if match else None
+
+
+def build_agent_prompt(repo: str, workspace: str, pr_events: list[dict[str, Any]]) -> str:
+    first = pr_events[0]
+    pr_num = first["pr"]
+    title = first["title"]
+    url = first["url"]
+    head_ref = first["headRefName"]
+    base_ref = first["baseRefName"]
+    event_types = [e["type"] for e in pr_events]
+    payload = json.dumps(pr_events, indent=2)
+
+    lines = [
+        f"GitHub PR watcher event for {repo} PR #{pr_num} ({title}): {url}",
+        f"Branch: `{head_ref}` -> `{base_ref}`",
+        f"Workspace: `{workspace}`" if workspace else "",
+        f"Event(s): {', '.join(event_types)}",
+        "",
+        "Follow the repository's `AGENTS.md` / VCS conventions (using `gh app-auth exec --` for bot auth when configured) and the `pr-review-responder` / `pr-lifecycle-watcher` skills:",
+    ]
+    if "REVIEW_FEEDBACK" in event_types or "CI_FAILED" in event_types:
+        lines.append(
+            "- For review comments/questions or CI failures: answer questions inline as the bot, or push targeted `fixup!` / review-round commits on "
+            f"`{head_ref}`, rebase any stacked descendant PR branches, run the repository's formatting/lint/test suite, push updated branches, and reply inline as the bot."
+        )
+    if "READY_TO_MERGE" in event_types:
+        lines.append(
+            f"- PR #{pr_num} is APPROVED with green CI and 0 unresolved threads targeting `{base_ref}`. Re-verify all gates, check for open child PRs targeting `{head_ref}`, squash-merge PR #{pr_num} WITHOUT `--delete-branch` if children exist, retarget child PR(s) to `--base {base_ref}`, delete the merged remote branch, sync `{base_ref}`, rebase any remaining stacked PRs onto `{base_ref}`, re-validate, and push updated branches."
+        )
+    lines.extend(["", "Event payload:", "```json", payload, "```"])
+    return "\n".join(ln for ln in lines if ln is not None)
+
+
+def dispatch_to_agentapi(
+    pr_state: dict[str, Any],
+    prompt: str,
+    dry_run: bool = False,
+) -> tuple[str, str | None]:
+    conv_id = pr_state.get("conversation_id")
+    if dry_run:
+        action = f"send-message {conv_id}" if conv_id else "new-conversation"
+        log(f"[dry-run] would invoke: agentapi {action}")
+        print(f"--- DRY RUN agentapi {action} ---\n{prompt}\n", flush=True)
+        return action, conv_id
+
+    if conv_id:
+        proc = subprocess.run(
+            ["agentapi", "send-message", conv_id, prompt],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return "send-message", conv_id
+        log(
+            f"agentapi send-message {conv_id} failed (exit {proc.returncode}: {proc.stderr.strip()}); "
+            "falling back to new-conversation"
+        )
+
+    proc = subprocess.run(
+        ["agentapi", "new-conversation", prompt],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"agentapi new-conversation failed (exit {proc.returncode}): "
+            f"{proc.stderr.strip() or proc.stdout.strip()}"
+        )
+    new_conv_id = parse_conversation_id(proc.stdout)
+    if new_conv_id:
+        pr_state["conversation_id"] = new_conv_id
+    return "new-conversation", new_conv_id
+
+
+def verify_github_signature(secret: str, payload: bytes, sig_header: str | None) -> bool:
+    if not secret:
+        return True
+    if not sig_header or not sig_header.startswith("sha256="):
+        return False
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, sig_header.strip())
+
+
+def start_webhook_server(port: int, secret: str, wake_event: threading.Event) -> http.server.ThreadingHTTPServer:
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.rstrip("/") == "/health":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"status":"ok"}\n')
+                return
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b"not found\n")
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            sig = self.headers.get("X-Hub-Signature-256")
+            if not verify_github_signature(secret, body, sig):
+                self.send_response(401)
+                self.end_headers()
+                self.wfile.write(b"invalid signature\n")
+                return
+            gh_event = (self.headers.get("X-GitHub-Event") or "").strip().lower()
+            if gh_event == "ping":
+                log("GitHub webhook ping received and verified.")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true,"event":"ping"}\n')
+                return
+            if gh_event in WAKE_WEBHOOK_EVENTS:
+                log(f"Webhook received ({gh_event}); waking sync loop immediately")
+                wake_event.set()
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true,"status":"accepted"}\n')
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    log(f"Webhook listener active on http://127.0.0.1:{port} (HMAC verified: {bool(secret)})")
+    return server
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Antigravity Desktop Sidecar PR Watcher")
+    parser.add_argument("--repo", required=True, help="Repository in owner/repo format")
+    parser.add_argument("--workspace", default="", help="Workspace path or file:// URI")
+    parser.add_argument(
+        "--prs",
+        nargs="*",
+        type=int,
+        default=[],
+        help="Optional subset of PR numbers to watch (default: all open PRs in repo)",
+    )
+    parser.add_argument("--state-file", type=Path, default=None, help="Override state JSON path")
+    parser.add_argument("--interval", type=int, default=30, help="Poll interval seconds (default: 30)")
+    parser.add_argument("--bot-login", default="", help="Bot login to ignore (with or without [bot])")
+    parser.add_argument(
+        "--allowed-reviewers",
+        default="",
+        help="Comma-separated allowlist of GitHub logins (empty = any non-bot user)",
+    )
+    parser.add_argument(
+        "--webhook-port",
+        type=int,
+        default=0,
+        help="Optional local HTTP port for instant GitHub webhook wakeups (uses $GITHUB_WEBHOOK_SECRET)",
+    )
+    parser.add_argument("--once", action="store_true", help="Run a single poll cycle and exit")
+    parser.add_argument("--snapshot", action="store_true", help="Seed state file without dispatching")
+    parser.add_argument("--dry-run", action="store_true", help="Print agentapi prompts without calling agentapi")
+    return parser.parse_args()
+
+
+def run_cycle(
+    owner: str,
+    repo: str,
+    repo_nwo: str,
+    workspace: str,
+    state_path: Path,
+    bot_login: str,
+    allowed_reviewers: set[str],
+    pr_filter: set[int],
+    use_app_auth: bool,
+    snapshot_only: bool,
+    dry_run: bool,
+) -> int:
+    state = load_state(state_path)
+    default_branch, open_prs = fetch_open_prs(owner, repo, use_app_auth=use_app_auth)
+    open_numbers = set()
+    dispatched = 0
+
+    for pr in open_prs:
+        pr_num = int(pr["number"])
+        if pr_filter and pr_num not in pr_filter:
+            continue
+        open_numbers.add(pr_num)
+        pr_state = get_pr_state(state, pr_num)
+        pr_events = evaluate_pr(
+            default_branch=default_branch,
+            pr=pr,
+            pr_state=pr_state,
+            bot_login=bot_login,
+            allowed_reviewers=allowed_reviewers,
+            snapshot_only=snapshot_only,
+        )
+        if pr_events and not snapshot_only:
+            prompt = build_agent_prompt(repo_nwo, workspace, pr_events)
+            action, conv_id = dispatch_to_agentapi(pr_state, prompt, dry_run=dry_run)
+            log(
+                f"Dispatched PR #{pr_num} ({[e['type'] for e in pr_events]}) via agentapi {action}"
+                + (f" (conv={conv_id})" if conv_id else "")
+            )
+            dispatched += 1
+
+    # Prune closed/merged PRs from active state so state.json stays small
+    for key in list((state.get("prs") or {}).keys()):
+        try:
+            num = int(key)
+        except ValueError:
+            continue
+        if (not pr_filter or num in pr_filter) and num not in open_numbers:
+            del state["prs"][key]
+
+    save_state(state_path, state)
+    return dispatched
+
+
+def main() -> int:
+    args = parse_args()
+    if "/" not in args.repo:
+        log(f"Invalid --repo '{args.repo}': expected owner/repo")
+        return 2
+    owner, repo = args.repo.split("/", 1)
+    workspace = normalize_workspace_path(args.workspace)
+    state_path = args.state_file or default_state_file()
+    bot_login = normalize_login(args.bot_login)
+    allowed_reviewers = {
+        normalize_login(part)
+        for part in re.split(r"[,\s]+", args.allowed_reviewers)
+        if part.strip()
+    }
+    pr_filter = set(args.prs or [])
+    use_app_auth = has_gh_app_auth()
+    wake_event = threading.Event()
+
+    if args.webhook_port > 0:
+        secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "")
+        start_webhook_server(args.webhook_port, secret, wake_event)
+
+    log(
+        f"Started watching {args.repo} (interval={args.interval}s, app_auth={use_app_auth}, "
+        f"state={state_path}, reviewers={sorted(allowed_reviewers) or 'any'})"
+    )
+
+    backoff = max(args.interval, 5)
+    while True:
+        try:
+            dispatched = run_cycle(
+                owner=owner,
+                repo=repo,
+                repo_nwo=args.repo,
+                workspace=workspace,
+                state_path=state_path,
+                bot_login=bot_login,
+                allowed_reviewers=allowed_reviewers,
+                pr_filter=pr_filter,
+                use_app_auth=use_app_auth,
+                snapshot_only=args.snapshot,
+                dry_run=args.dry_run,
+            )
+            if args.snapshot:
+                log("Snapshot complete; exiting.")
+                return 0
+            if args.once:
+                log(f"Single poll complete (dispatched={dispatched}); exiting.")
+                return 0
+            backoff = max(args.interval, 5)
+        except Exception as exc:
+            log(f"Poll error (retrying in {backoff}s): {exc}")
+            if args.once or args.snapshot:
+                return 1
+            wake_event.wait(timeout=backoff)
+            wake_event.clear()
+            backoff = min(backoff * 2, 300)
+            continue
+
+        wake_event.wait(timeout=max(args.interval, 5))
+        wake_event.clear()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

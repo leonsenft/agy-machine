@@ -1,0 +1,231 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <!-- Crisp matte ceramic-cream front chassis -->
+    <linearGradient id="agy3-front-fill" x1="20" y1="12" x2="108" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F7F3EA"/>
+      <stop offset="50%" stop-color="#E9E3D3"/>
+      <stop offset="100%" stop-color="#CEC7B4"/>
+    </linearGradient>
+
+    <!-- Front chassis crisp bevel rim -->
+    <linearGradient id="agy3-front-rim" x1="18" y1="12" x2="110" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="42%" stop-color="#FFFDF8" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#5E574A" stop-opacity="0.48"/>
+    </linearGradient>
+
+    <!-- Crisp International Orange hardware accents -->
+    <linearGradient id="agy3-orange-h" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FF7D38"/>
+      <stop offset="50%" stop-color="#EC5514"/>
+      <stop offset="100%" stop-color="#C63D08"/>
+    </linearGradient>
+    <linearGradient id="agy3-orange-v" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FF8C4A"/>
+      <stop offset="48%" stop-color="#EC5514"/>
+      <stop offset="100%" stop-color="#B03305"/>
+    </linearGradient>
+    <radialGradient id="agy3-orange-btn" cx="35%" cy="30%" r="70%">
+      <stop offset="0%" stop-color="#FFA062"/>
+      <stop offset="45%" stop-color="#EC5514"/>
+      <stop offset="100%" stop-color="#B53606"/>
+    </radialGradient>
+
+    <!-- High-contrast brushed steel circular bezel -->
+    <linearGradient id="agy3-bezel-outer" x1="39" y1="29" x2="89" y2="79" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="26%" stop-color="#D7DDE5"/>
+      <stop offset="62%" stop-color="#7D8795"/>
+      <stop offset="100%" stop-color="#3C4450"/>
+    </linearGradient>
+    <linearGradient id="agy3-bezel-inner" x1="43" y1="33" x2="85" y2="75" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1C232D"/>
+      <stop offset="50%" stop-color="#5E6A79"/>
+      <stop offset="100%" stop-color="#10161F"/>
+    </linearGradient>
+
+    <!-- High-contrast deep glass chamber -->
+    <radialGradient id="agy3-chamber" cx="64" cy="54" r="22.8" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#144C78"/>
+      <stop offset="46%" stop-color="#071D32"/>
+      <stop offset="82%" stop-color="#030D18"/>
+      <stop offset="100%" stop-color="#01050A"/>
+    </radialGradient>
+
+    <!-- Crisp luminous plasma fill for exact Antigravity mark -->
+    <radialGradient id="agy3-a-fill" cx="50%" cy="40%" r="58%">
+      <stop offset="0%" stop-color="#ECFEFF" stop-opacity="0.98"/>
+      <stop offset="42%" stop-color="#52F2FF" stop-opacity="0.82"/>
+      <stop offset="80%" stop-color="#06B6D4" stop-opacity="0.54"/>
+      <stop offset="100%" stop-color="#0284C7" stop-opacity="0.38"/>
+    </radialGradient>
+
+    <!-- Crisp optical glass reflection crescent -->
+    <linearGradient id="agy3-glass-sheen" x1="44" y1="34" x2="64" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.62"/>
+      <stop offset="55%" stop-color="#D8FAFF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Energetic diffuse levitation gradients -->
+    <radialGradient id="agy3-hover-outer" cx="50%" cy="50%" r="50%" fx="50%" fy="30%">
+      <stop offset="0%" stop-color="#00D4FF" stop-opacity="0.84"/>
+      <stop offset="36%" stop-color="#06B6D4" stop-opacity="0.54"/>
+      <stop offset="68%" stop-color="#0284C7" stop-opacity="0.2"/>
+      <stop offset="100%" stop-color="#0284C7" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agy3-hover-mid" cx="50%" cy="50%" r="50%" fx="50%" fy="34%">
+      <stop offset="0%" stop-color="#5CF3FF" stop-opacity="0.96"/>
+      <stop offset="46%" stop-color="#00C4FF" stop-opacity="0.64"/>
+      <stop offset="78%" stop-color="#0284C7" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0284C7" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agy3-hover-core" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#F5FEFF" stop-opacity="0.98"/>
+      <stop offset="44%" stop-color="#5CF2FF" stop-opacity="0.8"/>
+      <stop offset="100%" stop-color="#00C2FF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="agy3-hover-wisp" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#A6F9FF" stop-opacity="0.88"/>
+      <stop offset="55%" stop-color="#00C8FF" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#00C8FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="agy3-bottom-bounce" x1="36" y1="95.3" x2="92" y2="95.3" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38E8FF" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#8CF6FF" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#38E8FF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Tightened glow & diffusion filters (root coordinate space) -->
+    <filter id="agy3-plasma-glow" x="24" y="20" width="80" height="72" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="2.4" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="agy3-energy-outer-blur" x="8" y="84" width="112" height="42" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="2.4"/>
+    </filter>
+    <filter id="agy3-energy-core-blur" x="20" y="88" width="88" height="30" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="1.4"/>
+    </filter>
+
+    <clipPath id="agy3-glass-clip">
+      <circle cx="64" cy="54" r="22.4"/>
+    </clipPath>
+    <clipPath id="agy3-front-clip">
+      <rect x="18" y="12" width="92" height="84" rx="21"/>
+    </clipPath>
+  </defs>
+
+  <!-- Vibrant diffuse levitation energy field -->
+  <g>
+    <g filter="url(#agy3-energy-outer-blur)">
+      <ellipse cx="64" cy="105" rx="39" ry="11.5" fill="url(#agy3-hover-outer)"/>
+      <ellipse cx="64" cy="102.5" rx="28" ry="9" fill="url(#agy3-hover-mid)"/>
+    </g>
+    <g filter="url(#agy3-energy-core-blur)">
+      <ellipse cx="64" cy="106.5" rx="25" ry="3.6" fill="url(#agy3-hover-wisp)"/>
+      <ellipse cx="64" cy="98" rx="20.5" ry="5.2" fill="url(#agy3-hover-core)"/>
+    </g>
+  </g>
+
+  <!-- Right-side orange rotary knob profile -->
+  <g>
+    <!-- Short stem collar meeting the chassis edge -->
+    <rect x="109.2" y="64" width="2.4" height="8" rx="0.6" fill="#786F61"/>
+    <!-- Knurled orange dial head -->
+    <rect x="110.8" y="62.2" width="5.2" height="11.6" rx="2" fill="url(#agy3-orange-v)" stroke="#7F2706" stroke-width="1"/>
+    <!-- Subtle tactile knurl ridges -->
+    <g stroke="#FFB98A" stroke-width="0.75" stroke-linecap="round" opacity="0.72">
+      <line x1="112.1" y1="65.6" x2="114.6" y2="65.6"/>
+      <line x1="112.1" y1="68" x2="114.6" y2="68"/>
+      <line x1="112.1" y1="70.4" x2="114.6" y2="70.4"/>
+    </g>
+  </g>
+
+  <!-- Crisp front-elevation matte cream chassis -->
+  <g>
+    <rect x="18" y="12" width="92" height="84" rx="21" fill="url(#agy3-front-fill)" stroke="#686154" stroke-opacity="0.72" stroke-width="1.5"/>
+    <rect x="19" y="13" width="90" height="82" rx="20" stroke="url(#agy3-front-rim)" stroke-width="1.2"/>
+  </g>
+
+  <!-- Front face panel details (clipped to chassis) -->
+  <g clip-path="url(#agy3-front-clip)">
+    <!-- Crisp machined panel seam grooves -->
+    <g stroke="#867E70" stroke-opacity="0.65" stroke-width="1.2">
+      <line x1="64" y1="17.2" x2="64" y2="23.5"/>
+      <line x1="64" y1="84.5" x2="64" y2="90.8"/>
+      <line x1="18" y1="54" x2="33" y2="54"/>
+      <line x1="95" y1="54" x2="110" y2="54"/>
+    </g>
+    <g stroke="#FFFDF8" stroke-opacity="0.7" stroke-width="0.8">
+      <line x1="65.1" y1="17.2" x2="65.1" y2="23.5"/>
+      <line x1="65.1" y1="84.5" x2="65.1" y2="90.8"/>
+      <line x1="18" y1="55.1" x2="33" y2="55.1"/>
+      <line x1="95" y1="55.1" x2="110" y2="55.1"/>
+    </g>
+
+    <!-- Crisp top & bottom recessed orange clasps -->
+    <rect x="45" y="10.8" width="38" height="6.5" rx="2.6" fill="url(#agy3-orange-h)" stroke="#8A2B07" stroke-opacity="0.6" stroke-width="1"/>
+    <line x1="48.5" y1="13.2" x2="79.5" y2="13.2" stroke="#FFC094" stroke-width="1" stroke-linecap="round" opacity="0.78"/>
+
+    <rect x="47" y="90.7" width="34" height="6.5" rx="2.4" fill="url(#agy3-orange-h)" stroke="#8A2B07" stroke-opacity="0.6" stroke-width="1"/>
+    <!-- Cyan energy rim bounce along underside -->
+    <line x1="36" y1="95.3" x2="92" y2="95.3" stroke="url(#agy3-bottom-bounce)" stroke-width="1.5"/>
+
+    <!-- Front-face tactile orange push-button (top-left) -->
+    <g>
+      <circle cx="30.5" cy="25.5" r="5.3" fill="#6B6457" opacity="0.38"/>
+      <circle cx="30.8" cy="25.8" r="5" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="0.8"/>
+      <circle cx="30.5" cy="25.5" r="4.2" fill="url(#agy3-orange-btn)" stroke="#852907" stroke-width="0.9"/>
+      <path d="M28.2 24.4A2.6 2.6 0 0 1 31.4 22.8" stroke="#FFD0B0" stroke-width="0.85" stroke-linecap="round" opacity="0.8"/>
+    </g>
+
+    <!-- Crisp 3x3 speaker grille dot matrix (top-right) -->
+    <g fill="#3E3A32">
+      <circle cx="90.5" cy="21.5" r="1.25"/><circle cx="94.5" cy="21.5" r="1.25"/><circle cx="98.5" cy="21.5" r="1.25"/>
+      <circle cx="90.5" cy="25.5" r="1.25"/><circle cx="94.5" cy="25.5" r="1.25"/><circle cx="98.5" cy="25.5" r="1.25"/>
+      <circle cx="90.5" cy="29.5" r="1.25"/><circle cx="94.5" cy="29.5" r="1.25"/><circle cx="98.5" cy="29.5" r="1.25"/>
+    </g>
+  </g>
+
+  <!-- Crisp brushed steel circular porthole bezel -->
+  <g>
+    <circle cx="64" cy="54" r="30.9" fill="#5E584D" opacity="0.34"/>
+    <circle cx="64" cy="54" r="29.8" fill="url(#agy3-bezel-outer)" stroke="#49525E" stroke-width="1.1"/>
+    <circle cx="64" cy="54" r="27.6" stroke="#FFFFFF" stroke-opacity="0.5" stroke-width="0.9"/>
+    <circle cx="64" cy="54" r="24.4" fill="url(#agy3-bezel-inner)"/>
+    <circle cx="64" cy="54" r="22.4" fill="url(#agy3-chamber)"/>
+  </g>
+
+  <!-- Exact Google Antigravity logo plasma core (bevel-clipped tapering tips) -->
+  <g clip-path="url(#agy3-glass-clip)">
+    <!-- Refined plasma chamber wisps -->
+    <ellipse cx="64" cy="55" rx="17" ry="12" transform="rotate(-22 64 55)" stroke="#22D3EE" stroke-width="0.85" opacity="0.2"/>
+    <ellipse cx="64" cy="56" rx="15.5" ry="10.5" transform="rotate(26 64 56)" stroke="#38BDF8" stroke-width="0.75" opacity="0.16"/>
+    <circle cx="64" cy="55" r="16" fill="#06B6D4" opacity="0.15"/>
+
+    <!-- Outer cyan plasma bloom (root coordinate space) -->
+    <g filter="url(#agy3-plasma-glow)">
+      <g transform="translate(42.966 37) scale(2.7)">
+        <path d="M14.0777 13.984C14.945 14.6345 16.2458 14.2008 15.0533 13.0084C11.476 9.53949 12.2349 0 7.79033 0C3.34579 0 4.10461 9.53949 0.527295 13.0084C-0.773543 14.3092 0.635692 14.6345 1.50293 13.984C4.86344 11.7076 4.64663 7.69664 7.79033 7.69664C10.934 7.69664 10.7172 11.7076 14.0777 13.984Z"
+              fill="#06B6D4" fill-opacity="0.7" stroke="#06B6D4" stroke-width="1.05" stroke-linejoin="round"/>
+      </g>
+    </g>
+
+    <!-- Crisp luminous Antigravity body & incandescent edge -->
+    <g transform="translate(42.966 37) scale(2.7)">
+      <path d="M14.0777 13.984C14.945 14.6345 16.2458 14.2008 15.0533 13.0084C11.476 9.53949 12.2349 0 7.79033 0C3.34579 0 4.10461 9.53949 0.527295 13.0084C-0.773543 14.3092 0.635692 14.6345 1.50293 13.984C4.86344 11.7076 4.64663 7.69664 7.79033 7.69664C10.934 7.69664 10.7172 11.7076 14.0777 13.984Z"
+            fill="url(#agy3-a-fill)" stroke="#74F6FF" stroke-width="0.48" stroke-linejoin="round"/>
+      <path d="M14.0777 13.984C14.945 14.6345 16.2458 14.2008 15.0533 13.0084C11.476 9.53949 12.2349 0 7.79033 0C3.34579 0 4.10461 9.53949 0.527295 13.0084C-0.773543 14.3092 0.635692 14.6345 1.50293 13.984C4.86344 11.7076 4.64663 7.69664 7.79033 7.69664C10.934 7.69664 10.7172 11.7076 14.0777 13.984Z"
+            stroke="#FFFFFF" stroke-width="0.24" stroke-linejoin="round"/>
+    </g>
+
+    <!-- Sleek optical glass crescent reflection & crisp inner bevel occlusion shadow -->
+    <path d="M44.6 50.5A20 20 0 0 1 67 34.4C58.8 36.2 50 42.4 44.6 50.5Z" fill="url(#agy3-glass-sheen)"/>
+    <circle cx="64" cy="54" r="22.4" stroke="#02070E" stroke-opacity="0.72" stroke-width="1.8"/>
+    <circle cx="64" cy="54" r="21.2" stroke="#B8FAFF" stroke-opacity="0.18" stroke-width="0.8"/>
+  </g>
+</svg>
