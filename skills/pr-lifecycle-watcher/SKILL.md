@@ -32,8 +32,10 @@ safety-net poll fallback) and invokes `agentapi new-conversation` /
 
 Follow the **`pr-review-responder`** skill:
 
-1. Use `gh app-auth exec --` for all repository `gh` commands whenever
-   `gh app-auth list` has a matching app configured.
+1. Check whether `gh-app-auth` has a matching app for this repository via
+   `gh app-auth test --repo github.com/<owner>/<repo>`. When configured, prefix
+   all repository `gh` commands below with `gh app-auth exec --`; otherwise, run
+   plain `gh` directly.
 2. If the human comment is a **design question** without requested code changes,
    answer clearly inline using the thread's `rootCommentId` (`databaseId`) and
    leave resolution to the reviewer.
@@ -53,12 +55,16 @@ Before merging, re-verify **every** safety gate live via GraphQL / `gh pr view`:
 
 - `baseRefName` equals the repository's default branch (typically `main`) —
   **never** auto-merge a stacked child PR into a parent PR branch.
-- Approved by an allowed reviewer, with no pending `CHANGES_REQUESTED`.
+- Approved by an allowed reviewer, with no pending `CHANGES_REQUESTED` or
+  `REVIEW_REQUIRED`.
 - `0` unresolved review threads.
 - All CI checks completed with `SUCCESS` (no pending, failed, or cancelled runs).
-- `mergeable == "MERGEABLE"` and `isDraft == false`.
+- `mergeable == "MERGEABLE"`, `mergeStateStatus` is `CLEAN` (or `HAS_HOOKS`),
+  and `isDraft == false`.
+- Capture the verified `headRefOid` so the merge cannot race with a new push.
 
-Once verified, execute the **stacked-safe squash-merge**:
+Once verified, execute the **stacked-safe squash-merge** (omit the
+`gh app-auth exec --` prefix if `gh-app-auth` is not configured for this repo):
 
 1. Check for open child PRs targeting `<headRefName>`:
    ```bash
@@ -66,27 +72,33 @@ Once verified, execute the **stacked-safe squash-merge**:
    ```
 2. **If child PRs exist**, do **not** pass `--delete-branch` to `gh pr merge`
    (deleting the base branch before retargeting can cause GitHub to auto-close
-   child PRs). Instead:
+   child PRs). Pass `--match-head-commit <headRefOid>` to prevent merging an
+   unreviewed commit pushed mid-flight:
    ```bash
-   gh app-auth exec -- gh pr merge <pr> --squash
+   gh app-auth exec -- gh pr merge <pr> --squash --match-head-commit <headRefOid>
    for child in <child-pr-numbers>; do
      gh app-auth exec -- gh pr edit "$child" --base <default-branch>
    done
-   gh app-auth exec -- gh api -X DELETE "repos/<owner>/<repo>/git/refs/heads/<headRefName>"
+   # May return HTTP 404/422 if the repository has "Automatically delete head branches" enabled
+   gh app-auth exec -- gh api -X DELETE "repos/<owner>/<repo>/git/refs/heads/<headRefName>" || true
    ```
    **If no child PRs exist**:
    ```bash
-   gh app-auth exec -- gh pr merge <pr> --squash --delete-branch
+   gh app-auth exec -- gh pr merge <pr> --squash --match-head-commit <headRefOid> --delete-branch
    ```
 3. Sync the default branch and rebase any remaining stacked PRs onto it:
-   - With `jj`:
+   - With `jj` (rebase the **child PR's own commit**, not the merged parent commit):
      ```bash
      jj git fetch --branch '*'
-     jj rebase -s <first-remaining-child> -d <default-branch>@origin
+     jj rebase -s <first-remaining-child-rev> -d <default-branch>@origin
      ```
-   - With `git`: rebase each remaining stacked branch onto
-     `origin/<default-branch>`.
+   - With `git` (use `--onto` so pre-squash parent commits are not replayed):
+     ```bash
+     git fetch origin
+     git rebase --onto "origin/<default-branch>" <old-parent-head-sha> <child-branch>
+     ```
    Resolve any conflicts, run the repository's full validation suite, and push
-   the rebased bookmarks/branches.
+   the rebased bookmarks/branches (`jj git push ...` or
+   `git push --force-with-lease origin <child-branch>`).
 4. Post a concise summary confirming that PR `#<pr>` was squash-merged into
    `<default-branch>` (listing any retargeted/rebased child PRs).

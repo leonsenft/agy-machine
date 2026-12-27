@@ -17,10 +17,11 @@ pull requests.
    - With `jj`: `jj git fetch --branch '*'` (ensures single-branch clones also
      fetch PR bookmarks).
    - With `git`: `git fetch origin`.
-   Prefix repository `gh` commands with `gh app-auth exec --` whenever
-   `gh app-auth list` has a matching app configured so all PR replies and
-   comments are authored by the GitHub App bot rather than the user's personal
-   OAuth account.
+   Check whether `gh-app-auth` has a matching app for this repository via
+   `gh app-auth test --repo github.com/<owner>/<repo>`. When configured, prefix
+   repository `gh` commands below with `gh app-auth exec --` so all PR replies
+   and comments are authored by the GitHub App bot rather than the user's
+   personal OAuth account; otherwise, omit the prefix and use plain `gh`.
 2. Inspect PR metadata, reviews, general comments, and CI checks:
    ```bash
    gh app-auth exec -- gh pr view <pr-number> --json number,title,headRefName,baseRefName,state,reviews,comments,statusCheckRollup
@@ -43,7 +44,7 @@ pull requests.
                isResolved
                path
                line
-               comments(first: 20) {
+               comments(first: 100) {
                  nodes { databaseId author { login } body }
                }
              }
@@ -67,8 +68,10 @@ Answer clearly inline (Step 5) without making speculative code changes, and
 leave resolution to the human reviewer.
 
 ### With `jj` (supports stacked PRs)
-1. Track the PR's bookmark locally if not already tracked, read its original
-   commit subject, and create a new child commit on top of it:
+1. Track the PR's bookmark locally if not already tracked, read the PR's original
+   commit subject (stripping any existing leading `fixup! ` prefix on round 2+
+   so you never nest `fixup! fixup! ...`), and create a new child commit on top
+   of `<headRefName>`:
    ```bash
    jj bookmark track <headRefName> --remote origin
    jj log -r <headRefName> --no-graph -T 'description.first_line() ++ "\n"'
@@ -76,7 +79,7 @@ leave resolution to the human reviewer.
    ```
 2. Implement targeted fixes for each actionable review item or CI failure.
 3. Describe the commit using `fixup!` convention referencing the original PR
-   commit subject:
+   commit subject (without duplicating `fixup! `):
    ```bash
    jj describe -m "fixup! <original commit subject>"
    ```
@@ -93,8 +96,10 @@ leave resolution to the human reviewer.
 
 ### With `git`
 Check out `<headRefName>`, implement the targeted fixes, commit with
-`git commit -m "fixup! <original commit subject>"`, and rebase any dependent
-stacked branches if present.
+`git commit -m "fixup! <original commit subject>"` (stripping any leading
+`fixup! ` prefix if `<headRefName>` already ends in a review-round fixup
+commit), and rebase any dependent stacked branches onto `<headRefName>` if
+present.
 
 ## 3. Re-Validate
 
@@ -110,6 +115,8 @@ commit—and on the tip(s) of the stack if descendant branches were rebased.
 - With `git`:
   ```bash
   git push origin <headRefName>
+  # For any rebased descendant stacked branches:
+  git push --force-with-lease origin <descendant-branch>
   ```
 
 ## 5. Reply Inline and Summarize
@@ -123,6 +130,9 @@ commit—and on the tip(s) of the stack if descendant branches were rebased.
    <concise explanation of the change or answer, referencing the fixup commit SHA>
    EOF
    ```
+   *(Alternatively, for very long threads or when you only have the GraphQL
+   `threadId`, use the `addPullRequestReviewThreadReply` GraphQL mutation with
+   `pullRequestReviewThreadId`.)*
 2. Leave thread resolution to the human reviewer unless explicitly asked to
    resolve threads.
 3. Post a short summary comment on the PR listing addressed items, validation

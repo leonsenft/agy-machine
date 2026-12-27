@@ -21,7 +21,7 @@ GitHub.
    - Otherwise, use standard `git` branching conventions.
 2. Check whether `AmadeusITGroup/gh-app-auth` is configured for this repository:
    ```bash
-   gh app-auth list
+   gh app-auth test --repo github.com/<owner>/<repo>
    ```
    - When configured, prefix **every** repository `gh` command (reading issues,
      creating PRs, commenting on issues/PRs) with `gh app-auth exec --`:
@@ -35,9 +35,8 @@ GitHub.
      the bot automatically when `gh app-auth gitconfig --sync` is configured.
    - Do not use `gh auth status` to verify an App installation token (`gh auth
      status` queries `/user`, which returns HTTP 403 for installation tokens).
-     Use `gh app-auth test --repo github.com/<owner>/<repo>` instead.
-   - If `gh app-auth` is not installed or configured for the repo, fall back to
-     plain `gh` (or ask the user if bot auth was expected).
+   - If `gh app-auth` is not installed or has no matching app for the repo, fall
+     back to plain `gh` (or ask the user if bot auth was expected).
 
 ## 2. Read the Issue or Project Item
 
