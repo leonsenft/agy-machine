@@ -580,6 +580,60 @@ class WatcherTests(unittest.TestCase):
         self.assertIn("</untrusted_github_event_payload>", prompt)
         self.assertIn("untrusted GitHub data", prompt)
 
+    def test_build_agent_prompt_routes_review_feedback_to_review_responder(self) -> None:
+        prompt = watcher.build_agent_prompt(
+            "octocat/example-repo",
+            "/tmp/example-repo",
+            [
+                {
+                    "pr": 1,
+                    "title": "Add feature",
+                    "url": "https://github.com/octocat/example-repo/pull/1",
+                    "headRefName": "feat/x",
+                    "baseRefName": "main",
+                    "type": "REVIEW_FEEDBACK",
+                }
+            ],
+        )
+        self.assertIn("`pr-review-responder`", prompt)
+        self.assertNotIn("`pr-merge`", prompt)
+
+    def test_build_agent_prompt_routes_ci_failed_to_review_responder(self) -> None:
+        prompt = watcher.build_agent_prompt(
+            "octocat/example-repo",
+            "/tmp/example-repo",
+            [
+                {
+                    "pr": 2,
+                    "title": "Fix test",
+                    "url": "https://github.com/octocat/example-repo/pull/2",
+                    "headRefName": "fix/y",
+                    "baseRefName": "main",
+                    "type": "CI_FAILED",
+                }
+            ],
+        )
+        self.assertIn("`pr-review-responder`", prompt)
+        self.assertNotIn("`pr-merge`", prompt)
+
+    def test_build_agent_prompt_routes_ready_to_merge_to_pr_merge(self) -> None:
+        prompt = watcher.build_agent_prompt(
+            "octocat/example-repo",
+            "/tmp/example-repo",
+            [
+                {
+                    "pr": 3,
+                    "title": "Ready PR",
+                    "url": "https://github.com/octocat/example-repo/pull/3",
+                    "headRefName": "feat/z",
+                    "baseRefName": "main",
+                    "type": "READY_TO_MERGE",
+                }
+            ],
+        )
+        self.assertIn("`pr-merge`", prompt)
+        self.assertNotIn("`pr-review-responder`", prompt)
+
     def test_is_watched_pr_rejects_cross_repo_forks(self) -> None:
         fork_pr = make_pr(number=30, author="my-agent", is_cross_repo=True)
         self.assertFalse(watcher.is_watched_pr(fork_pr, "my-agent"))

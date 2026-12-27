@@ -2,25 +2,22 @@
 name: pr-review-responder
 description: >-
   Check, address, and reply to GitHub pull request review comments, requested
-  changes, or failing CI checks on one or more PRs (including stacked jj PRs),
-  using review-round fixup! commits and gh-app-auth bot authentication when
-  configured.
+  changes, or failing CI checks on one or more PRs (including sidecar
+  REVIEW_FEEDBACK / CI_FAILED events and stacked jj PRs), using review-round
+  fixup! commits and gh-app-auth bot authentication when configured.
 ---
 # Pull Request Review Responder
 
 Follow this procedure when addressing review feedback or CI failures on open
-pull requests.
+pull requests (including `REVIEW_FEEDBACK` and `CI_FAILED` events dispatched by
+the bundled `github-pr-watcher` sidecar).
+
+Follow [../../references/github-vcs.md](../../references/github-vcs.md) for
+`jj`, `gh-app-auth`, syncing, local CI validation, and pushing conventions.
 
 ## 1. Sync and Inspect PR Feedback & CI Status
 
-1. Sync remote refs:
-   - With `jj`: `jj git fetch --branch '*'` (ensures single-branch clones also
-     fetch PR bookmarks).
-   - With `git`: `git fetch origin`.
-   Prefix repository `gh` commands with `gh app-auth exec --` whenever
-   `gh app-auth list` has a matching app configured so all PR replies and
-   comments are authored by the GitHub App bot rather than the user's personal
-   OAuth account.
+1. Sync remote refs.
 2. Inspect PR metadata, reviews, general comments, and CI checks:
    ```bash
    gh app-auth exec -- gh pr view <pr-number> --json number,title,headRefName,baseRefName,state,reviews,comments,statusCheckRollup
@@ -43,7 +40,7 @@ pull requests.
                isResolved
                path
                line
-               comments(first: 20) {
+               comments(first: 100) {
                  nodes { databaseId author { login } body }
                }
              }
@@ -59,60 +56,37 @@ pull requests.
 
 During active review, push incremental `fixup!` commits rather than rewriting
 existing commits in place so reviewers can inspect diffs between review rounds
-(unless the repository's `AGENTS.md` explicitly requests force-pushing amended
-commits).
+(unless the repository's `AGENTS.md` explicitly requests amending commits).
 
-### If a comment is only a design question
-Answer clearly inline (Step 5) without making speculative code changes, and
-leave resolution to the human reviewer.
+- **Design question only**: Answer clearly inline (Step 4) without making
+  speculative code changes, and leave resolution to the human reviewer.
+- **Actionable review items or CI failures**:
+  1. Track the PR's bookmark locally if not already tracked, read the PR's
+     original commit subject, and create a new child change on top of
+     `<headRefName>`:
+     ```bash
+     jj bookmark track <headRefName> --remote origin
+     jj log -r 'roots(<baseRefName>@origin..<headRefName>)' --no-graph -T 'description.first_line() ++ "\n"'
+     jj new <headRefName>
+     ```
+  2. Implement targeted fixes, describe with `fixup!`, and advance the bookmark:
+     ```bash
+     jj describe -m "fixup! <original commit subject>"
+     jj bookmark set <headRefName> -r @
+     ```
+  3. If descendant stacked PR bookmarks exist, rebase the descendant chain onto
+     the updated `<headRefName>` and resolve any conflicts:
+     ```bash
+     jj rebase -s <first-descendant-commit> -d <headRefName>
+     jj log -r '<headRefName>::'
+     ```
 
-### With `jj` (supports stacked PRs)
-1. Track the PR's bookmark locally if not already tracked, read its original
-   commit subject, and create a new child commit on top of it:
-   ```bash
-   jj bookmark track <headRefName> --remote origin
-   jj log -r <headRefName> --no-graph -T 'description.first_line() ++ "\n"'
-   jj new <headRefName>
-   ```
-2. Implement targeted fixes for each actionable review item or CI failure.
-3. Describe the commit using `fixup!` convention referencing the original PR
-   commit subject:
-   ```bash
-   jj describe -m "fixup! <original commit subject>"
-   ```
-4. Advance the PR bookmark to the new `fixup!` commit:
-   ```bash
-   jj bookmark set <headRefName> -r @
-   ```
-5. If this PR has descendant stacked PR bookmarks, rebase the descendant chain
-   onto the updated `<headRefName>` and resolve any conflicts before pushing:
-   ```bash
-   jj rebase -s <first-descendant-commit> -d <headRefName>
-   jj log -r '<headRefName>::'
-   ```
+## 3. Re-Validate and Push
 
-### With `git`
-Check out `<headRefName>`, implement the targeted fixes, commit with
-`git commit -m "fixup! <original commit subject>"`, and rebase any dependent
-stacked branches if present.
+Validate locally (including the tip(s) of any rebased stack) and push all
+updated bookmarks.
 
-## 3. Re-Validate
-
-Run the repository's full formatting, lint, and test suite on the updated PR
-commit—and on the tip(s) of the stack if descendant branches were rebased.
-
-## 4. Push Updated Branches / Bookmarks
-
-- With `jj`:
-  ```bash
-  jj git push --bookmark <headRefName> [--bookmark <descendant-bookmark> ...]
-  ```
-- With `git`:
-  ```bash
-  git push origin <headRefName>
-  ```
-
-## 5. Reply Inline and Summarize
+## 4. Reply Inline and Summarize
 
 1. Reply directly to each addressed or answered inline review thread using its
    first comment's numeric `databaseId` (prefer heredoc `-F body=@-` to avoid
