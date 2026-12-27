@@ -239,6 +239,9 @@ class WatcherTests(unittest.TestCase):
         self.assertTrue(watcher.verify_github_signature(secret, payload, sig))
         self.assertFalse(watcher.verify_github_signature(secret, payload, "sha256=deadbeef"))
         self.assertFalse(watcher.verify_github_signature(secret, payload, None))
+        # Fail closed when secret is empty
+        self.assertFalse(watcher.verify_github_signature("", payload, sig))
+        self.assertFalse(watcher.verify_github_signature("", payload, None))
 
     def test_webhook_http_server_health_ping_and_wake(self) -> None:
         secret = "test-webhook-secret"
@@ -289,6 +292,45 @@ class WatcherTests(unittest.TestCase):
             with urllib.request.urlopen(req) as resp:
                 self.assertEqual(resp.status, 202)
             self.assertTrue(wake.is_set())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_webhook_rejects_missing_secret_and_oversized_or_malformed_body(self) -> None:
+        wake = threading.Event()
+        with self.assertRaises(ValueError):
+            watcher.start_webhook_server(0, "", wake)
+
+        secret = "test-webhook-secret"
+        server = watcher.start_webhook_server(0, secret, wake, max_body_bytes=32)
+        port = server.server_address[1]
+        try:
+            # Oversized payload -> 413 before reading/verifying
+            big_body = b"x" * 64
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/",
+                data=big_body,
+                headers={"X-GitHub-Event": "pull_request_review"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req)
+            self.assertEqual(ctx.exception.code, 413)
+            self.assertFalse(wake.is_set())
+
+            # Non-numeric Content-Length -> 400
+            import http.client
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.putrequest("POST", "/")
+                conn.putheader("Content-Length", "not-a-number")
+                conn.endheaders()
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 400)
+                resp.read()
+            finally:
+                conn.close()
         finally:
             server.shutdown()
             server.server_close()

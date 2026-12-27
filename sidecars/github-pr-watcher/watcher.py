@@ -139,6 +139,8 @@ WAKE_WEBHOOK_EVENTS = {
     "check_run",
     "workflow_run",
 }
+MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
+WEBHOOK_SOCKET_TIMEOUT_SECS = 15.0
 
 
 def log(msg: str) -> None:
@@ -628,15 +630,30 @@ def dispatch_to_agentapi(
 
 def verify_github_signature(secret: str, payload: bytes, sig_header: str | None) -> bool:
     if not secret:
-        return True
+        return False
     if not sig_header or not sig_header.startswith("sha256="):
         return False
     expected = "sha256=" + hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, sig_header.strip())
 
 
-def start_webhook_server(port: int, secret: str, wake_event: threading.Event) -> http.server.ThreadingHTTPServer:
+def start_webhook_server(
+    port: int,
+    secret: str,
+    wake_event: threading.Event,
+    *,
+    allow_insecure: bool = False,
+    max_body_bytes: int = MAX_WEBHOOK_BODY_BYTES,
+) -> http.server.ThreadingHTTPServer:
+    if not secret and not allow_insecure:
+        raise ValueError(
+            "GITHUB_WEBHOOK_SECRET must be configured when the webhook server is enabled "
+            "(pass --allow-insecure-webhook to override)"
+        )
+
     class Handler(http.server.BaseHTTPRequestHandler):
+        timeout = WEBHOOK_SOCKET_TIMEOUT_SECS
+
         def do_GET(self) -> None:  # noqa: N802
             if self.path.rstrip("/") == "/health":
                 self.send_response(200)
@@ -649,10 +666,33 @@ def start_webhook_server(port: int, secret: str, wake_event: threading.Event) ->
             self.wfile.write(b"not found\n")
 
         def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length", "0"))
+            raw_length = self.headers.get("Content-Length")
+            if raw_length is None:
+                self.send_response(411)
+                self.end_headers()
+                self.wfile.write(b"missing content-length\n")
+                return
+            try:
+                length = int(raw_length)
+            except ValueError:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b"invalid content-length\n")
+                return
+            if length < 0:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b"invalid content-length\n")
+                return
+            if length > max_body_bytes:
+                self.send_response(413)
+                self.end_headers()
+                self.wfile.write(b"payload too large\n")
+                return
+
             body = self.rfile.read(length)
             sig = self.headers.get("X-Hub-Signature-256")
-            if not verify_github_signature(secret, body, sig):
+            if not (allow_insecure and not secret) and not verify_github_signature(secret, body, sig):
                 self.send_response(401)
                 self.end_headers()
                 self.wfile.write(b"invalid signature\n")
@@ -679,7 +719,8 @@ def start_webhook_server(port: int, secret: str, wake_event: threading.Event) ->
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    log(f"Webhook listener active on http://127.0.0.1:{port} (HMAC verified: {bool(secret)})")
+    actual_port = server.server_address[1]
+    log(f"Webhook listener active on http://127.0.0.1:{actual_port} (HMAC verified: {bool(secret)})")
     return server
 
 
@@ -707,6 +748,11 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=0,
         help="Optional local HTTP port for instant GitHub webhook wakeups (uses $GITHUB_WEBHOOK_SECRET)",
+    )
+    parser.add_argument(
+        "--allow-insecure-webhook",
+        action="store_true",
+        help="Allow starting the webhook HTTP server without GITHUB_WEBHOOK_SECRET (not recommended)",
     )
     parser.add_argument("--once", action="store_true", help="Run a single poll cycle and exit")
     parser.add_argument("--snapshot", action="store_true", help="Seed state file without dispatching")
@@ -787,8 +833,20 @@ def main() -> int:
     wake_event = threading.Event()
 
     if args.webhook_port > 0:
-        secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "")
-        start_webhook_server(args.webhook_port, secret, wake_event)
+        secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "").strip()
+        if not secret and not args.allow_insecure_webhook:
+            log(
+                f"GITHUB_WEBHOOK_SECRET is not set; skipping webhook listener on port "
+                f"{args.webhook_port} and running in polling-only mode "
+                "(set GITHUB_WEBHOOK_SECRET or pass --allow-insecure-webhook)."
+            )
+        else:
+            start_webhook_server(
+                args.webhook_port,
+                secret,
+                wake_event,
+                allow_insecure=args.allow_insecure_webhook,
+            )
 
     log(
         f"Started watching {args.repo} (interval={args.interval}s, app_auth={use_app_auth}, "
