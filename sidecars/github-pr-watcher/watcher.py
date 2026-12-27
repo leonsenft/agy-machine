@@ -22,8 +22,9 @@ Trigger modes:
 - Default: silent GraphQL polling every `--interval` seconds (zero extra infra).
 - Optional push mode (`--webhook-port 8787`): also listens for signed GitHub
   webhooks (`X-Hub-Signature-256` with `$GITHUB_WEBHOOK_SECRET`) to wake the
-  sync loop immediately on `pull_request_review`, `pull_request_review_comment`,
-  `issue_comment`, `check_suite`, or `workflow_run`.
+  sync loop immediately on `pull_request`, `pull_request_review`,
+  `pull_request_review_comment`, `issue_comment`, `check_suite`, `check_run`,
+  or `workflow_run`.
 """
 
 from __future__ import annotations
