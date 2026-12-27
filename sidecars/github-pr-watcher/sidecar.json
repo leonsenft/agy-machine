@@ -49,7 +49,7 @@
     },
     {
       "key": "GITHUB_WEBHOOK_SECRET",
-      "description": "Shared HMAC secret configured in your GitHub App Webhook settings.",
+      "description": "Shared HMAC secret configured in your GitHub App Webhook settings (required when WEBHOOK_PORT > 0; optional when 0).",
       "string_arg": {
         "placeholder": "openssl rand -hex 32"
       }

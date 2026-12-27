@@ -70,9 +70,11 @@ Because the bundled sidecar declares setup arguments and scoped `agent_permissio
    - `REPO`: Target repository in `owner/repo` format.
    - `BOT_LOGIN`: Your GitHub App bot login (e.g., `my-agent` — `[bot]` suffix is normalized automatically; leave blank if not using a bot account).
    - `WEBHOOK_PORT`: Local HTTP port for signed GitHub webhooks (default `8787`; set `0` to disable webhook listener and use polling only).
-   - `GITHUB_WEBHOOK_SECRET`: Shared HMAC secret (e.g. `openssl rand -hex 32`) matching your GitHub App Webhook secret.
+   - `GITHUB_WEBHOOK_SECRET`: Shared HMAC secret (e.g. `openssl rand -hex 32`) matching your GitHub App Webhook secret (required when `WEBHOOK_PORT` > 0; optional when `0`).
    - `POLL_INTERVAL_SECS`: Safety-net GraphQL poll interval in seconds (default `300`).
 4. Review the scoped **Agent Permissions** (`read_file`, `write_file` limited to `${WORKSPACE}`, plus `gh`, `jj`) and click **Enable**.
+
+   > **Note on least-privilege permissions:** Language-specific build, lint, or test runners (such as `cargo`, `pytest`, `npm`, or `go`) are intentionally not pre-granted and will prompt for approval when the agent validates fixes unless you grant them for your workspace.
 
 Antigravity stores your argument values privately in `~/.gemini/config/config.json` — no secrets are ever stored in this repository.
 
@@ -119,6 +121,19 @@ Validate the Antigravity plugin package locally (requires `agy` CLI):
 ```bash
 agy plugin validate --strict .
 ```
+
+## Operations & Troubleshooting
+
+- **Seeding an existing repository without replaying old comments:** Before enabling the sidecar on a repository with existing bot-authored open PRs, run a one-time snapshot to mark current reviews and comments as seen (pass `--state-file` if targeting a specific `state.json`):
+  ```bash
+  python3 sidecars/github-pr-watcher/watcher.py \
+    --repo owner/repo \
+    --bot-login my-agent \
+    --snapshot
+  ```
+- **Resetting tracked state:** Per-PR conversation IDs and seen event IDs are stored in `$ANTIGRAVITY_EXECUTABLE_DATA_DIR/state.json` (falling back to `~/.gemini/antigravity/sidecar_data/github-pr-watcher/data/state.json` when run standalone). Delete this file to reset tracked PR state.
+- **Repositories without CI workflows:** `READY_TO_MERGE` requires `ci_state == "SUCCESS"`. Repositories with no configured status checks or GitHub Actions workflows report `NONE` and will not auto-trigger merges.
+- **Desktop runtime `PATH`:** The sidecar requires `python3`, `gh`, and `agentapi` (provided by the Antigravity desktop runtime) on the desktop app's `PATH` (spawned agent runs also use `jj`).
 
 ## Roadmap
 
