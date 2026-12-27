@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Antigravity Machine">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+  </defs>
+  <!-- ~10% transparent outer padding (12px on 128px canvas) -->
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="url(#bg)"/>
+  <!-- Stylized pull-request merge flow + automation pulse -->
+  <g fill="none" stroke="#FFFFFF" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Main vertical trunk -->
+    <line x1="44" y1="42" x2="44" y2="86"/>
+    <!-- Curved merge branch -->
+    <path d="M 84 42 C 84 64, 64 64, 44 64"/>
+  </g>
+  <!-- Nodes -->
+  <circle cx="44" cy="40" r="8" fill="#FFFFFF"/>
+  <circle cx="44" cy="88" r="8" fill="#FFFFFF"/>
+  <circle cx="84" cy="40" r="8" fill="#FFFFFF"/>
+  <!-- Spark / autonomous pulse accent -->
+  <path d="M 84 74 L 87 82 L 95 85 L 87 88 L 84 96 L 81 88 L 73 85 L 81 82 Z" fill="#E0F2FE"/>
+</svg>

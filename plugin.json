@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-machine",
+  "displayName": "Antigravity Machine",
+  "version": "0.1.0",
+  "description": "End-to-end GitHub PR lifecycle automation for Antigravity.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Pick up a GitHub issue, implement it, and open stacked PRs",
+    "Address open PR review comments and failing CI checks",
+    "Check PR approval status and squash-merge ready PRs safely"
+  ],
+  "author": {
+    "name": "Leon Senft",
+    "url": "https://github.com/leonsenft"
+  },
+  "homepage": "https://github.com/leonsenft/agy-machine",
+  "repository": "https://github.com/leonsenft/agy-machine",
+  "license": "MIT",
+  "keywords": [
+    "github",
+    "pull-requests",
+    "automation",
+    "sidecar",
+    "jujutsu"
+  ]
+}
