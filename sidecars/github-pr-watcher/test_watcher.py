@@ -24,6 +24,8 @@ def make_pr(
     head: str = "feat/part-1",
     head_oid: str = "abc123",
     is_draft: bool = False,
+    is_cross_repo: bool = False,
+    author: str = "my-agent-bot",
     mergeable: str = "MERGEABLE",
     review_decision: str | None = None,
     reviews: list | None = None,
@@ -38,6 +40,8 @@ def make_pr(
         "url": f"https://github.com/octocat/example-repo/pull/{number}",
         "state": "OPEN",
         "isDraft": is_draft,
+        "isCrossRepository": is_cross_repo,
+        "author": {"login": author} if author else None,
         "baseRefName": base,
         "headRefName": head,
         "headRefOid": head_oid,
@@ -319,6 +323,62 @@ class WatcherTests(unittest.TestCase):
             ],
         )
         self.assertNotIn("cargo", prompt.lower())
+        self.assertIn("<untrusted_github_event_payload>", prompt)
+        self.assertIn("</untrusted_github_event_payload>", prompt)
+        self.assertIn("untrusted GitHub data", prompt)
+
+    def test_pr_author_and_fork_filtering(self) -> None:
+        # Cross-repository fork PR is skipped by default even if author matches
+        fork_pr = make_pr(number=30, author="my-agent-bot", is_cross_repo=True)
+        self.assertFalse(watcher.is_watched_pr(fork_pr, {"my-agent-bot", "octocat"}))
+        self.assertTrue(watcher.is_watched_pr(fork_pr, {"my-agent-bot", "octocat"}, allow_fork_prs=True))
+
+        # External PR author is skipped when author allowlist is populated
+        external_pr = make_pr(
+            number=31,
+            author="untrusted-user",
+            head_oid="sha_ext_fail",
+            rollup_state="FAILURE",
+            checks=[
+                {
+                    "__typename": "CheckRun",
+                    "name": "CI",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://example.com/fail",
+                }
+            ],
+        )
+        self.assertFalse(watcher.is_watched_pr(external_pr, {"my-agent-bot", "octocat"}))
+
+        # Trusted bot-authored PR passes even with [bot] suffix
+        bot_pr = make_pr(number=32, author="my-agent-bot[bot]")
+        self.assertTrue(watcher.is_watched_pr(bot_pr, {"my-agent-bot", "octocat"}))
+
+        # run_cycle skips external failing PR and never dispatches it
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            with (
+                mock.patch.object(watcher, "fetch_open_prs", return_value=("main", [fork_pr, external_pr])),
+                mock.patch.object(watcher, "dispatch_to_agentapi") as mdispatch,
+            ):
+                dispatched = watcher.run_cycle(
+                    owner="octocat",
+                    repo="example-repo",
+                    repo_nwo="octocat/example-repo",
+                    workspace="/tmp/example-repo",
+                    state_path=state_path,
+                    bot_login="my-agent-bot",
+                    allowed_reviewers={"octocat"},
+                    pr_filter=set(),
+                    use_app_auth=False,
+                    snapshot_only=False,
+                    dry_run=False,
+                )
+            self.assertEqual(dispatched, 0)
+            mdispatch.assert_not_called()
 
 
 if __name__ == "__main__":
