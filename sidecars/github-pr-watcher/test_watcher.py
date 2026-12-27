@@ -91,12 +91,14 @@ class WatcherTests(unittest.TestCase):
                             {
                                 "databaseId": 1,
                                 "author": {"login": "octocat"},
+                                "authorAssociation": "OWNER",
                                 "createdAt": "2026-12-26T01:00:00Z",
                                 "body": "Initial question",
                             },
                             {
                                 "databaseId": 2,
                                 "author": {"login": "my-agent-bot"},
+                                "authorAssociation": "CONTRIBUTOR",
                                 "createdAt": "2026-12-26T02:00:00Z",
                                 "body": "Bot reply",
                             },
@@ -106,7 +108,7 @@ class WatcherTests(unittest.TestCase):
             ]
         )
         # Initial run: latest comment in unresolved thread is from bot -> silent
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent-bot", {"octocat"})
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent-bot")
         self.assertEqual(events, [])
 
         # Human replies -> REVIEW_FEEDBACK fires once
@@ -114,16 +116,17 @@ class WatcherTests(unittest.TestCase):
             {
                 "databaseId": 3,
                 "author": {"login": "octocat"},
+                "authorAssociation": "OWNER",
                 "createdAt": "2026-12-26T03:00:00Z",
                 "body": "Please refactor",
             }
         )
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent-bot", {"octocat"})
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent-bot")
         self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
         self.assertEqual(events[0]["details"]["threadComments"][0]["databaseId"], 3)
 
         # Next poll with no changes -> silent
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent-bot", {"octocat"})
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent-bot")
         self.assertEqual(events, [])
 
     def test_ready_to_merge_handles_null_review_decision_and_blocks_stacked_child(self) -> None:
@@ -133,11 +136,13 @@ class WatcherTests(unittest.TestCase):
             "state": "APPROVED",
             "submittedAt": "2026-12-26T04:00:00Z",
             "author": {"login": "octocat"},
+            "authorAssociation": "OWNER",
+            "authorCanPushToRepository": True,
             "body": "",
         }
         # PR targeting main -> READY_TO_MERGE even when reviewDecision is null
         pr_main = make_pr(number=14, base="main", review_decision=None, reviews=[approved_review])
-        events = watcher.evaluate_pr("main", pr_main, watcher.get_pr_state(state, 14), "my-agent-bot", {"octocat"})
+        events = watcher.evaluate_pr("main", pr_main, watcher.get_pr_state(state, 14), "my-agent-bot")
         self.assertEqual([e["type"] for e in events], ["READY_TO_MERGE"])
 
         # Stacked child PR targeting parent branch -> MUST NOT emit READY_TO_MERGE
@@ -148,8 +153,174 @@ class WatcherTests(unittest.TestCase):
             review_decision=None,
             reviews=[approved_review],
         )
-        events_child = watcher.evaluate_pr("main", pr_child, watcher.get_pr_state(state, 15), "my-agent-bot", {"octocat"})
+        events_child = watcher.evaluate_pr("main", pr_child, watcher.get_pr_state(state, 15), "my-agent-bot")
         self.assertEqual(events_child, [])
+
+    def test_approval_gate_requires_push_access(self) -> None:
+        # Public user without push access must NOT satisfy approval gate even if reviewDecision=APPROVED
+        pr_non_collab = make_pr(
+            number=20,
+            review_decision="APPROVED",
+            reviews=[
+                {
+                    "databaseId": 20,
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-26T04:00:00Z",
+                    "author": {"login": "stranger"},
+                    "authorAssociation": "NONE",
+                    "authorCanPushToRepository": False,
+                    "body": "",
+                }
+            ],
+        )
+        approved, approvers = watcher.is_approved_by_collaborator(pr_non_collab, "my-agent-bot")
+        self.assertFalse(approved)
+        self.assertEqual(approvers, [])
+
+        # Collaborator with push access satisfies approval gate
+        pr_collab = make_pr(
+            number=21,
+            review_decision="APPROVED",
+            reviews=[
+                {
+                    "databaseId": 21,
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-26T04:00:00Z",
+                    "author": {"login": "octocat"},
+                    "authorAssociation": "COLLABORATOR",
+                    "authorCanPushToRepository": True,
+                    "body": "",
+                }
+            ],
+        )
+        approved, approvers = watcher.is_approved_by_collaborator(pr_collab, "my-agent-bot")
+        self.assertTrue(approved)
+        self.assertEqual(approvers, ["octocat"])
+
+        # Bot's own review is ignored even with push access
+        pr_bot = make_pr(
+            number=22,
+            review_decision=None,
+            reviews=[
+                {
+                    "databaseId": 22,
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-26T04:00:00Z",
+                    "author": {"login": "my-agent-bot[bot]"},
+                    "authorAssociation": "COLLABORATOR",
+                    "authorCanPushToRepository": True,
+                    "body": "",
+                }
+            ],
+        )
+        approved, approvers = watcher.is_approved_by_collaborator(pr_bot, "my-agent-bot")
+        self.assertFalse(approved)
+        self.assertEqual(approvers, [])
+
+    def test_approval_gate_enforces_review_decision(self) -> None:
+        # reviewDecision=REVIEW_REQUIRED must block even when one collaborator approved
+        pr_needs_more = make_pr(
+            number=23,
+            review_decision="REVIEW_REQUIRED",
+            reviews=[
+                {
+                    "databaseId": 23,
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-26T04:00:00Z",
+                    "author": {"login": "octocat"},
+                    "authorAssociation": "OWNER",
+                    "authorCanPushToRepository": True,
+                    "body": "",
+                }
+            ],
+        )
+        approved, approvers = watcher.is_approved_by_collaborator(pr_needs_more, "my-agent-bot")
+        self.assertFalse(approved)
+        self.assertEqual(approvers, ["octocat"])
+
+        # Dismissed approval must clear approval status
+        pr_dismissed = make_pr(
+            number=24,
+            review_decision=None,
+            reviews=[
+                {
+                    "databaseId": 24,
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-26T04:00:00Z",
+                    "author": {"login": "octocat"},
+                    "authorAssociation": "OWNER",
+                    "authorCanPushToRepository": True,
+                    "body": "",
+                },
+                {
+                    "databaseId": 25,
+                    "state": "DISMISSED",
+                    "submittedAt": "2026-12-26T05:00:00Z",
+                    "author": {"login": "octocat"},
+                    "authorAssociation": "OWNER",
+                    "authorCanPushToRepository": True,
+                    "body": "",
+                },
+            ],
+        )
+        approved, approvers = watcher.is_approved_by_collaborator(pr_dismissed, "my-agent-bot")
+        self.assertFalse(approved)
+        self.assertEqual(approvers, [])
+
+    def test_review_feedback_filters_by_author_association(self) -> None:
+        state = {"prs": {}}
+        pr = make_pr(number=26)
+        # Seed initial state
+        self.assertEqual(
+            watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 26), "my-agent-bot"),
+            [],
+        )
+
+        # Untrusted public user comments are ignored
+        pr["comments"]["nodes"].extend(
+            [
+                {
+                    "databaseId": 100,
+                    "author": {"login": "stranger"},
+                    "authorAssociation": "NONE",
+                    "createdAt": "2026-12-26T06:00:00Z",
+                    "body": "Random drive-by comment",
+                },
+                {
+                    "databaseId": 101,
+                    "author": {"login": "past-contributor"},
+                    "authorAssociation": "CONTRIBUTOR",
+                    "createdAt": "2026-12-26T06:01:00Z",
+                    "body": "Contributor comment",
+                },
+            ]
+        )
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 26), "my-agent-bot")
+        self.assertEqual(events, [])
+
+        # OWNER, COLLABORATOR, and MEMBER comments trigger REVIEW_FEEDBACK
+        pr["comments"]["nodes"].extend(
+            [
+                {
+                    "databaseId": 102,
+                    "author": {"login": "org-member"},
+                    "authorAssociation": "MEMBER",
+                    "createdAt": "2026-12-26T06:02:00Z",
+                    "body": "Member feedback",
+                },
+                {
+                    "databaseId": 103,
+                    "author": {"login": "collab"},
+                    "authorAssociation": "COLLABORATOR",
+                    "createdAt": "2026-12-26T06:03:00Z",
+                    "body": "Collaborator feedback",
+                },
+            ]
+        )
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 26), "my-agent-bot")
+        self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
+        comment_ids = [c["databaseId"] for c in events[0]["details"]["prComments"]]
+        self.assertEqual(comment_ids, [102, 103])
 
     def test_ci_failure_fires_once_per_sha_and_ignores_cancelled(self) -> None:
         state = {"prs": {}}
@@ -166,8 +337,8 @@ class WatcherTests(unittest.TestCase):
                 }
             ],
         )
-        e1 = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent-bot", {"octocat"})
-        e2 = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent-bot", {"octocat"})
+        e1 = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent-bot")
+        e2 = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent-bot")
         self.assertEqual([e["type"] for e in e1], ["CI_FAILED"])
         self.assertEqual(e2, [])
 
@@ -182,6 +353,8 @@ class WatcherTests(unittest.TestCase):
                     "state": "APPROVED",
                     "submittedAt": "2026-12-26T04:00:00Z",
                     "author": {"login": "octocat"},
+                    "authorAssociation": "OWNER",
+                    "authorCanPushToRepository": True,
                     "body": "",
                 }
             ],
@@ -195,7 +368,7 @@ class WatcherTests(unittest.TestCase):
                 }
             ],
         )
-        e_cancel = watcher.evaluate_pr("main", pr_cancelled, watcher.get_pr_state(state, 15), "my-agent-bot", {"octocat"})
+        e_cancel = watcher.evaluate_pr("main", pr_cancelled, watcher.get_pr_state(state, 15), "my-agent-bot")
         self.assertEqual(e_cancel, [])
 
     def test_parse_conversation_id_formats(self) -> None:

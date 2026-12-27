@@ -21,12 +21,14 @@ safety-net poll fallback) and invokes `agentapi new-conversation` /
 `agentapi send-message` only when one of three actionable events arrives:
 
 - **`REVIEW_FEEDBACK`**: New review submission, inline review thread comment,
-  or PR comment from an allowed human reviewer (ignoring the bot's own replies).
+  or PR comment from a repository owner, collaborator, or org member (ignoring
+  the bot's own replies).
 - **`CI_FAILED`**: One or more completed checks on the current head SHA failed,
   timed out, or errored (ignoring superseded `CANCELLED` / `STALE` runs).
 - **`READY_TO_MERGE`**: PR targets the repository's default branch, is open,
-  non-draft, mergeable, approved by an allowed reviewer with no pending
-  `CHANGES_REQUESTED`, has 0 unresolved review threads, and all CI checks passed.
+  non-draft, mergeable, approved by a collaborator with push access with no
+  pending `CHANGES_REQUESTED`, has 0 unresolved review threads, and all CI
+  checks passed.
 
 ## 1. Handling `REVIEW_FEEDBACK` or `CI_FAILED`
 
@@ -53,7 +55,7 @@ Before merging, re-verify **every** safety gate live via GraphQL / `gh pr view`:
 
 - `baseRefName` equals the repository's default branch (typically `main`) —
   **never** auto-merge a stacked child PR into a parent PR branch.
-- Approved by an allowed reviewer, with no pending `CHANGES_REQUESTED`.
+- Approved by a collaborator with push access, with no pending `CHANGES_REQUESTED`.
 - `0` unresolved review threads.
 - All CI checks completed with `SUCCESS` (no pending, failed, or cancelled runs).
 - `mergeable == "MERGEABLE"` and `isDraft == false`.

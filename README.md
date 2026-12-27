@@ -29,7 +29,7 @@ GitHub App Webhook ──► Cloudflare Named Tunnel ──► 127.0.0.1:8787 (w
                                      (fixup! commits, replies, squash-merge)
 ```
 
-- **Silent while idle**: `watcher.py` runs as an Antigravity App sidecar (`restart_policy: "always"`). No agent session is created or woken until an allowed reviewer comments, CI fails, or a PR becomes merge-ready.
+- **Silent while idle**: `watcher.py` runs as an Antigravity App sidecar (`restart_policy: "always"`). No agent session is created or woken until a repository owner/collaborator/member comments, CI fails, or a PR becomes merge-ready.
 - **Per-PR conversation continuity**: Persists each PR's `conversation_id` in `$ANTIGRAVITY_EXECUTABLE_DATA_DIR/state.json` so follow-up review rounds resume the same conversation (`agentapi send-message`), falling back cleanly to `new-conversation` if archived.
 - **Stacked-PR safe**:
   - Ignores superseded `CANCELLED` / `STALE` CI checks from stacked pushes (never triggers false `CI_FAILED` and never counts as `SUCCESS`).
@@ -67,7 +67,6 @@ Because the bundled sidecar declares setup arguments and scoped `agent_permissio
    - `WORKSPACE`: Select your local repository checkout folder.
    - `REPO`: Target repository in `owner/repo` format.
    - `BOT_LOGIN`: Your GitHub App bot login (e.g., `my-agent-bot` — `[bot]` suffix is normalized automatically; leave blank if not using a bot account).
-   - `ALLOWED_REVIEWERS`: Comma-separated GitHub logins allowed to trigger review responses and auto-merges (prevents untrusted comments from triggering the agent).
    - `WEBHOOK_PORT`: Local HTTP port for signed GitHub webhooks (default `8787`; set `0` to disable webhook listener and use polling only).
    - `GITHUB_WEBHOOK_SECRET`: Shared HMAC secret (e.g. `openssl rand -hex 32`) matching your GitHub App Webhook secret.
    - `POLL_INTERVAL_SECS`: Safety-net GraphQL poll interval in seconds (default `300`).
@@ -109,7 +108,6 @@ Run a safe read-only dry run against a real repository without calling `agentapi
 python3 sidecars/github-pr-watcher/watcher.py \
   --repo owner/repo \
   --bot-login my-agent-bot \
-  --allowed-reviewers owner \
   --state-file /tmp/pr-watcher-test.json \
   --once --dry-run
 ```

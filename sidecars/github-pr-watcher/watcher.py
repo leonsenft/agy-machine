@@ -6,10 +6,11 @@ messages while idle) and dispatches to Antigravity via `agentapi` ONLY when an
 actionable PR event occurs:
 
 - REVIEW_FEEDBACK: new review submission, inline review thread comment, or PR
-  comment from an allowed human reviewer.
+  comment from a repository owner, collaborator, or org member.
 - CI_FAILED: one or more checks on the current head SHA failed/timed out.
 - READY_TO_MERGE: PR targets the default branch, is open/non-draft/mergeable,
-  has approval from an allowed reviewer, 0 unresolved review threads, and green CI.
+  has approval from a collaborator with push access, 0 unresolved review
+  threads, and green CI.
 
 Conversation continuity:
 - First event for a PR calls `agentapi new-conversation <prompt>` and persists
@@ -68,6 +69,8 @@ query($owner: String!, $repo: String!) {
             state
             submittedAt
             author { login }
+            authorAssociation
+            authorCanPushToRepository
             body
           }
         }
@@ -78,6 +81,7 @@ query($owner: String!, $repo: String!) {
             createdAt
             updatedAt
             author { login }
+            authorAssociation
             body
           }
         }
@@ -94,6 +98,7 @@ query($owner: String!, $repo: String!) {
                 createdAt
                 updatedAt
                 author { login }
+                authorAssociation
                 body
               }
             }
@@ -139,6 +144,7 @@ WAKE_WEBHOOK_EVENTS = {
     "check_run",
     "workflow_run",
 }
+TRUSTED_COMMENT_ASSOCIATIONS = {"OWNER", "COLLABORATOR", "MEMBER"}
 
 
 def log(msg: str) -> None:
@@ -304,17 +310,33 @@ def summarize_checks(pr: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
     return (rollup.get("state") or "UNKNOWN").upper(), []
 
 
-def is_approved_by_allowed(
+def is_trusted_commenter(item: dict[str, Any], bot_login: str) -> bool:
+    """Return True if a review/comment author is allowed to trigger REVIEW_FEEDBACK.
+
+    Excludes ``bot_login`` (this watcher's own GitHub App bot) so the agent's
+    own inline replies and summary comments cannot re-trigger REVIEW_FEEDBACK in
+    an infinite loop. Non-bot authors must either have push access (on reviews)
+    or have an OWNER, COLLABORATOR, or MEMBER association with the repository.
+    """
+    author = normalize_login((item.get("author") or {}).get("login"))
+    if not author or author == bot_login:
+        return False
+    if bool(item.get("authorCanPushToRepository")):
+        return True
+    assoc = (item.get("authorAssociation") or "").upper()
+    return assoc in TRUSTED_COMMENT_ASSOCIATIONS
+
+
+def is_approved_by_collaborator(
     pr: dict[str, Any],
     bot_login: str,
-    allowed_reviewers: set[str],
 ) -> tuple[bool, list[str]]:
     latest_decisive: dict[str, str] = {}
     for rev in (pr.get("reviews") or {}).get("nodes") or []:
         author = normalize_login((rev.get("author") or {}).get("login"))
         if not author or author == bot_login:
             continue
-        if allowed_reviewers and author not in allowed_reviewers:
+        if not bool(rev.get("authorCanPushToRepository")):
             continue
         st = (rev.get("state") or "").upper()
         if st in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
@@ -323,11 +345,9 @@ def is_approved_by_allowed(
     approvers = [u for u, st in latest_decisive.items() if st == "APPROVED"]
     has_changes_requested = any(st == "CHANGES_REQUESTED" for st in latest_decisive.values())
     review_decision = (pr.get("reviewDecision") or "").upper()
-    if review_decision == "CHANGES_REQUESTED" or has_changes_requested:
+    if review_decision in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"} or has_changes_requested:
         return False, approvers
-    if review_decision == "APPROVED" or bool(approvers):
-        return True, approvers
-    return False, []
+    return bool(approvers), approvers
 
 
 def evaluate_pr(
@@ -335,7 +355,6 @@ def evaluate_pr(
     pr: dict[str, Any],
     pr_state: dict[str, Any],
     bot_login: str,
-    allowed_reviewers: set[str],
     snapshot_only: bool = False,
 ) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
@@ -356,14 +375,6 @@ def evaluate_pr(
     reported_merge_shas = set(pr_state["reported_merge_ready_shas"])
     initialized = bool(pr_state.get("initialized"))
 
-    def is_human_allowed(login: str | None) -> bool:
-        norm = normalize_login(login)
-        if not norm or norm == bot_login:
-            return False
-        if allowed_reviewers and norm not in allowed_reviewers:
-            return False
-        return True
-
     new_reviews: list[dict[str, Any]] = []
     all_review_ids: set[int] = set()
     for rev in (pr.get("reviews") or {}).get("nodes") or []:
@@ -377,7 +388,7 @@ def evaluate_pr(
         author = (rev.get("author") or {}).get("login")
         rev_state = (rev.get("state") or "").upper()
         body = (rev.get("body") or "").strip()
-        if is_human_allowed(author) and (
+        if is_trusted_commenter(rev, bot_login) and (
             rev_state in {"CHANGES_REQUESTED", "APPROVED"} or bool(body)
         ):
             new_reviews.append(
@@ -408,7 +419,7 @@ def evaluate_pr(
             if db_id in seen_comments:
                 continue
             author = (c.get("author") or {}).get("login")
-            if not is_human_allowed(author):
+            if not is_trusted_commenter(c, bot_login):
                 continue
             if not initialized and (is_resolved or idx != len(t_comments) - 1):
                 continue
@@ -436,7 +447,7 @@ def evaluate_pr(
         if db_id in seen_comments:
             continue
         author = (c.get("author") or {}).get("login")
-        if not is_human_allowed(author):
+        if not is_trusted_commenter(c, bot_login):
             continue
         if not initialized and idx != len(pr_comments) - 1:
             continue
@@ -453,7 +464,7 @@ def evaluate_pr(
         r for r in new_reviews if initialized or r["state"] == "CHANGES_REQUESTED"
     ]
     ci_state, failed_checks = summarize_checks(pr)
-    approved, approvers = is_approved_by_allowed(pr, bot_login, allowed_reviewers)
+    approved, approvers = is_approved_by_collaborator(pr, bot_login)
     mergeable = (pr.get("mergeable") or "").upper()
     is_draft = bool(pr.get("isDraft"))
     targets_default = pr.get("baseRefName") == default_branch
@@ -698,11 +709,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--interval", type=int, default=30, help="Poll interval seconds (default: 30)")
     parser.add_argument("--bot-login", default="", help="Bot login to ignore (with or without [bot])")
     parser.add_argument(
-        "--allowed-reviewers",
-        default="",
-        help="Comma-separated allowlist of GitHub logins (empty = any non-bot user)",
-    )
-    parser.add_argument(
         "--webhook-port",
         type=int,
         default=0,
@@ -721,7 +727,6 @@ def run_cycle(
     workspace: str,
     state_path: Path,
     bot_login: str,
-    allowed_reviewers: set[str],
     pr_filter: set[int],
     use_app_auth: bool,
     snapshot_only: bool,
@@ -743,7 +748,6 @@ def run_cycle(
             pr=pr,
             pr_state=pr_state,
             bot_login=bot_login,
-            allowed_reviewers=allowed_reviewers,
             snapshot_only=snapshot_only,
         )
         if pr_events and not snapshot_only:
@@ -777,11 +781,6 @@ def main() -> int:
     workspace = normalize_workspace_path(args.workspace)
     state_path = args.state_file or default_state_file()
     bot_login = normalize_login(args.bot_login)
-    allowed_reviewers = {
-        normalize_login(part)
-        for part in re.split(r"[,\s]+", args.allowed_reviewers)
-        if part.strip()
-    }
     pr_filter = set(args.prs or [])
     use_app_auth = has_gh_app_auth()
     wake_event = threading.Event()
@@ -792,7 +791,7 @@ def main() -> int:
 
     log(
         f"Started watching {args.repo} (interval={args.interval}s, app_auth={use_app_auth}, "
-        f"state={state_path}, reviewers={sorted(allowed_reviewers) or 'any'})"
+        f"state={state_path})"
     )
 
     backoff = max(args.interval, 5)
@@ -805,7 +804,6 @@ def main() -> int:
                 workspace=workspace,
                 state_path=state_path,
                 bot_login=bot_login,
-                allowed_reviewers=allowed_reviewers,
                 pr_filter=pr_filter,
                 use_app_auth=use_app_auth,
                 snapshot_only=args.snapshot,

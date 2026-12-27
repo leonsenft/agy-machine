@@ -8,8 +8,6 @@
     "${REPO}",
     "--bot-login",
     "${BOT_LOGIN}",
-    "--allowed-reviewers",
-    "${ALLOWED_REVIEWERS}",
     "--interval",
     "${POLL_INTERVAL_SECS}",
     "--webhook-port",
@@ -39,13 +37,6 @@
       "description": "GitHub App bot login to ignore when detecting human feedback (with or without [bot]).",
       "string_arg": {
         "placeholder": "my-agent-bot"
-      }
-    },
-    {
-      "key": "ALLOWED_REVIEWERS",
-      "description": "Comma-separated GitHub logins allowed to trigger review responses and auto-merges.",
-      "string_arg": {
-        "placeholder": "owner1,owner2"
       }
     },
     {
