@@ -323,8 +323,10 @@ def is_approved_by_allowed(
     approvers = [u for u, st in latest_decisive.items() if st == "APPROVED"]
     has_changes_requested = any(st == "CHANGES_REQUESTED" for st in latest_decisive.values())
     review_decision = (pr.get("reviewDecision") or "").upper()
-    if review_decision == "CHANGES_REQUESTED" or has_changes_requested:
+    if review_decision in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"} or has_changes_requested:
         return False, approvers
+    if allowed_reviewers:
+        return bool(approvers), approvers
     if review_decision == "APPROVED" or bool(approvers):
         return True, approvers
     return False, []

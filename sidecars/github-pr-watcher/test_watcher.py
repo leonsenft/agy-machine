@@ -151,6 +151,73 @@ class WatcherTests(unittest.TestCase):
         events_child = watcher.evaluate_pr("main", pr_child, watcher.get_pr_state(state, 15), "my-agent-bot", {"octocat"})
         self.assertEqual(events_child, [])
 
+    def test_approval_gate_enforces_allowed_reviewers_and_review_decision(self) -> None:
+        # Unlisted collaborator approval with reviewDecision=APPROVED must NOT bypass allowlist
+        pr_unlisted = make_pr(
+            number=20,
+            review_decision="APPROVED",
+            reviews=[
+                {
+                    "databaseId": 20,
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-26T04:00:00Z",
+                    "author": {"login": "stranger"},
+                    "body": "",
+                }
+            ],
+        )
+        approved, approvers = watcher.is_approved_by_allowed(pr_unlisted, "my-agent-bot", {"octocat"})
+        self.assertFalse(approved)
+        self.assertEqual(approvers, [])
+
+        # reviewDecision=REVIEW_REQUIRED must block even when one allowed reviewer approved
+        pr_needs_more = make_pr(
+            number=21,
+            review_decision="REVIEW_REQUIRED",
+            reviews=[
+                {
+                    "databaseId": 21,
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-26T04:00:00Z",
+                    "author": {"login": "octocat"},
+                    "body": "",
+                }
+            ],
+        )
+        approved, approvers = watcher.is_approved_by_allowed(pr_needs_more, "my-agent-bot", {"octocat"})
+        self.assertFalse(approved)
+        self.assertEqual(approvers, ["octocat"])
+
+        # Dismissed approval must clear approval status
+        pr_dismissed = make_pr(
+            number=22,
+            review_decision=None,
+            reviews=[
+                {
+                    "databaseId": 22,
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-26T04:00:00Z",
+                    "author": {"login": "octocat"},
+                    "body": "",
+                },
+                {
+                    "databaseId": 23,
+                    "state": "DISMISSED",
+                    "submittedAt": "2026-12-26T05:00:00Z",
+                    "author": {"login": "octocat"},
+                    "body": "",
+                },
+            ],
+        )
+        approved, approvers = watcher.is_approved_by_allowed(pr_dismissed, "my-agent-bot", {"octocat"})
+        self.assertFalse(approved)
+        self.assertEqual(approvers, [])
+
+        # Empty allowlist still honors reviewDecision=APPROVED
+        approved, approvers = watcher.is_approved_by_allowed(pr_unlisted, "my-agent-bot", set())
+        self.assertTrue(approved)
+        self.assertEqual(approvers, ["stranger"])
+
     def test_ci_failure_fires_once_per_sha_and_ignores_cancelled(self) -> None:
         state = {"prs": {}}
         pr = make_pr(
