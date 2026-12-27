@@ -28,6 +28,7 @@ Trigger modes:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import hmac
 import http.server
@@ -44,10 +45,11 @@ from pathlib import Path
 from typing import Any
 
 OPEN_PRS_QUERY = """
-query($owner: String!, $repo: String!) {
+query($owner: String!, $repo: String!, $cursor: String) {
   repository(owner: $owner, name: $repo) {
     defaultBranchRef { name }
-    pullRequests(states: OPEN, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    pullRequests(states: OPEN, first: 50, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
       nodes {
         number
         title
@@ -184,28 +186,41 @@ def has_gh_app_auth() -> bool:
 
 
 def fetch_open_prs(owner: str, repo: str, use_app_auth: bool) -> tuple[str, list[dict[str, Any]]]:
-    cmd = (["gh", "app-auth", "exec", "--"] if use_app_auth else []) + [
-        "gh",
-        "api",
-        "graphql",
-        "-f",
-        f"query={OPEN_PRS_QUERY}",
-        "-f",
-        f"owner={owner}",
-        "-f",
-        f"repo={repo}",
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"gh api graphql failed (exit {proc.returncode}): "
-            f"{proc.stderr.strip() or proc.stdout.strip()}"
-        )
-    data = json.loads(proc.stdout)
-    repo_data = data["data"]["repository"]
-    default_branch = (repo_data.get("defaultBranchRef") or {}).get("name") or "main"
-    prs = (repo_data.get("pullRequests") or {}).get("nodes") or []
-    return default_branch, prs
+    default_branch = "main"
+    all_prs: list[dict[str, Any]] = []
+    cursor: str | None = None
+    max_pages = 10
+
+    for _ in range(max_pages):
+        cmd = (["gh", "app-auth", "exec", "--"] if use_app_auth else []) + [
+            "gh",
+            "api",
+            "graphql",
+            "-f",
+            f"query={OPEN_PRS_QUERY}",
+            "-f",
+            f"owner={owner}",
+            "-f",
+            f"repo={repo}",
+        ]
+        if cursor:
+            cmd.extend(["-f", f"cursor={cursor}"])
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"gh api graphql failed (exit {proc.returncode}): "
+                f"{proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        data = json.loads(proc.stdout)
+        repo_data = data["data"]["repository"]
+        default_branch = (repo_data.get("defaultBranchRef") or {}).get("name") or default_branch
+        pr_conn = repo_data.get("pullRequests") or {}
+        all_prs.extend(pr_conn.get("nodes") or [])
+        page_info = pr_conn.get("pageInfo") or {}
+        if not page_info.get("hasNextPage") or not page_info.get("endCursor"):
+            break
+        cursor = page_info["endCursor"]
+    return default_branch, all_prs
 
 
 def default_state_file() -> Path:
@@ -219,8 +234,12 @@ def load_state(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {"prs": {}}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict) or not isinstance(loaded.get("prs"), dict):
+            raise ValueError("expected JSON object with 'prs' mapping")
+        return loaded
+    except Exception as exc:
+        log(f"WARNING: failed to load state file {path} ({exc}); starting with empty state")
         return {"prs": {}}
 
 
@@ -738,22 +757,31 @@ def run_cycle(
             continue
         open_numbers.add(pr_num)
         pr_state = get_pr_state(state, pr_num)
+        candidate_state = copy.deepcopy(pr_state)
         pr_events = evaluate_pr(
             default_branch=default_branch,
             pr=pr,
-            pr_state=pr_state,
+            pr_state=candidate_state,
             bot_login=bot_login,
             allowed_reviewers=allowed_reviewers,
             snapshot_only=snapshot_only,
         )
         if pr_events and not snapshot_only:
             prompt = build_agent_prompt(repo_nwo, workspace, pr_events)
-            action, conv_id = dispatch_to_agentapi(pr_state, prompt, dry_run=dry_run)
+            try:
+                action, conv_id = dispatch_to_agentapi(candidate_state, prompt, dry_run=dry_run)
+            except Exception as exc:
+                log(f"Failed to dispatch PR #{pr_num} ({[e['type'] for e in pr_events]}): {exc}")
+                continue
+            state["prs"][str(pr_num)] = candidate_state
+            save_state(state_path, state)
             log(
                 f"Dispatched PR #{pr_num} ({[e['type'] for e in pr_events]}) via agentapi {action}"
                 + (f" (conv={conv_id})" if conv_id else "")
             )
             dispatched += 1
+        else:
+            state["prs"][str(pr_num)] = candidate_state
 
     # Prune closed/merged PRs from active state so state.json stays small
     for key in list((state.get("prs") or {}).keys()):

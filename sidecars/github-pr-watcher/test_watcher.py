@@ -320,6 +320,153 @@ class WatcherTests(unittest.TestCase):
         )
         self.assertNotIn("cargo", prompt.lower())
 
+    def test_run_cycle_persists_per_pr_and_isolates_dispatch_failures(self) -> None:
+        import tempfile
+
+        pr1 = make_pr(
+            number=1,
+            head_oid="sha1",
+            rollup_state="FAILURE",
+            checks=[
+                {
+                    "__typename": "CheckRun",
+                    "name": "Lint",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://example.com/1",
+                }
+            ],
+        )
+        pr2 = make_pr(
+            number=2,
+            head_oid="sha2",
+            rollup_state="FAILURE",
+            checks=[
+                {
+                    "__typename": "CheckRun",
+                    "name": "Test",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://example.com/2",
+                }
+            ],
+        )
+        pr3 = make_pr(
+            number=3,
+            head_oid="sha3",
+            rollup_state="FAILURE",
+            checks=[
+                {
+                    "__typename": "CheckRun",
+                    "name": "Build",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://example.com/3",
+                }
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            # Seed a closed PR (#99) to verify pruning
+            watcher.save_state(state_path, {"prs": {"99": {"initialized": True}}})
+
+            def fake_dispatch(pr_state: dict, prompt: str, dry_run: bool = False) -> tuple[str, str | None]:
+                if "PR #2" in prompt:
+                    raise RuntimeError("agentapi timeout")
+                cid = "conv-1" if "PR #1" in prompt else "conv-3"
+                pr_state["conversation_id"] = cid
+                return "new-conversation", cid
+
+            with (
+                mock.patch.object(watcher, "fetch_open_prs", return_value=("main", [pr1, pr2, pr3])),
+                mock.patch.object(watcher, "dispatch_to_agentapi", side_effect=fake_dispatch),
+            ):
+                dispatched = watcher.run_cycle(
+                    owner="octocat",
+                    repo="example-repo",
+                    repo_nwo="octocat/example-repo",
+                    workspace="/tmp/example-repo",
+                    state_path=state_path,
+                    bot_login="my-agent-bot",
+                    allowed_reviewers={"octocat"},
+                    pr_filter=set(),
+                    use_app_auth=False,
+                    snapshot_only=False,
+                    dry_run=False,
+                )
+
+            self.assertEqual(dispatched, 2)
+            saved = watcher.load_state(state_path)
+            self.assertNotIn("99", saved["prs"])
+            self.assertEqual(saved["prs"]["1"]["conversation_id"], "conv-1")
+            self.assertEqual(saved["prs"]["1"]["reported_ci_failure_shas"], ["sha1"])
+            self.assertEqual(saved["prs"]["3"]["conversation_id"], "conv-3")
+            # PR #2 failed dispatch, so its CI failure must NOT be recorded yet
+            self.assertEqual(saved["prs"]["2"]["reported_ci_failure_shas"], [])
+
+            # Next cycle: PR #1 and #3 are silent; PR #2 retries and succeeds
+            with (
+                mock.patch.object(watcher, "fetch_open_prs", return_value=("main", [pr1, pr2, pr3])),
+                mock.patch.object(watcher, "dispatch_to_agentapi", return_value=("new-conversation", "conv-2")) as mdisp,
+            ):
+                dispatched2 = watcher.run_cycle(
+                    owner="octocat",
+                    repo="example-repo",
+                    repo_nwo="octocat/example-repo",
+                    workspace="/tmp/example-repo",
+                    state_path=state_path,
+                    bot_login="my-agent-bot",
+                    allowed_reviewers={"octocat"},
+                    pr_filter=set(),
+                    use_app_auth=False,
+                    snapshot_only=False,
+                    dry_run=False,
+                )
+            self.assertEqual(dispatched2, 1)
+            self.assertIn("PR #2", mdisp.call_args.args[1])
+
+            # Corrupt state file recovers cleanly
+            state_path.write_text("{corrupt json", encoding="utf-8")
+            self.assertEqual(watcher.load_state(state_path), {"prs": {}})
+
+    def test_fetch_open_prs_paginates(self) -> None:
+        page1 = json.dumps(
+            {
+                "data": {
+                    "repository": {
+                        "defaultBranchRef": {"name": "main"},
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": True, "endCursor": "CUR1"},
+                            "nodes": [{"number": 1}],
+                        },
+                    }
+                }
+            }
+        )
+        page2 = json.dumps(
+            {
+                "data": {
+                    "repository": {
+                        "defaultBranchRef": {"name": "main"},
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": "CUR2"},
+                            "nodes": [{"number": 2}],
+                        },
+                    }
+                }
+            }
+        )
+        with mock.patch("subprocess.run") as mrun:
+            mrun.side_effect = [
+                mock.Mock(returncode=0, stdout=page1, stderr=""),
+                mock.Mock(returncode=0, stdout=page2, stderr=""),
+            ]
+            branch, prs = watcher.fetch_open_prs("octocat", "example-repo", use_app_auth=False)
+            self.assertEqual(branch, "main")
+            self.assertEqual([p["number"] for p in prs], [1, 2])
+            self.assertIn("cursor=CUR1", mrun.call_args_list[1].args[0])
+
 
 if __name__ == "__main__":
     unittest.main()
