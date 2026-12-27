@@ -167,10 +167,19 @@ def normalize_workspace_path(raw: str | None) -> str:
     return raw
 
 
-def has_gh_app_auth() -> bool:
+def has_gh_app_auth(repo_nwo: str = "") -> bool:
     if not shutil.which("gh"):
         return False
     try:
+        if repo_nwo:
+            proc = subprocess.run(
+                ["gh", "app-auth", "test", "--repo", f"github.com/{repo_nwo}"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            return proc.returncode == 0
         proc = subprocess.run(
             ["gh", "app-auth", "list"],
             capture_output=True,
@@ -183,8 +192,17 @@ def has_gh_app_auth() -> bool:
         return False
 
 
-def fetch_open_prs(owner: str, repo: str, use_app_auth: bool) -> tuple[str, list[dict[str, Any]]]:
-    cmd = (["gh", "app-auth", "exec", "--"] if use_app_auth else []) + [
+def fetch_open_prs(
+    owner: str,
+    repo: str,
+    use_app_auth: bool,
+    workspace: str = "",
+) -> tuple[str, list[dict[str, Any]]]:
+    cmd = (
+        ["gh", "app-auth", "exec", "--repo", f"github.com/{owner}/{repo}", "--"]
+        if use_app_auth
+        else []
+    ) + [
         "gh",
         "api",
         "graphql",
@@ -195,7 +213,15 @@ def fetch_open_prs(owner: str, repo: str, use_app_auth: bool) -> tuple[str, list
         "-f",
         f"repo={repo}",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+    run_cwd = workspace if workspace and Path(workspace).is_dir() else None
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        cwd=run_cwd,
+        check=False,
+    )
     if proc.returncode != 0:
         raise RuntimeError(
             f"gh api graphql failed (exit {proc.returncode}): "
@@ -728,7 +754,9 @@ def run_cycle(
     dry_run: bool,
 ) -> int:
     state = load_state(state_path)
-    default_branch, open_prs = fetch_open_prs(owner, repo, use_app_auth=use_app_auth)
+    default_branch, open_prs = fetch_open_prs(
+        owner, repo, use_app_auth=use_app_auth, workspace=workspace
+    )
     open_numbers = set()
     dispatched = 0
 
@@ -783,7 +811,7 @@ def main() -> int:
         if part.strip()
     }
     pr_filter = set(args.prs or [])
-    use_app_auth = has_gh_app_auth()
+    use_app_auth = has_gh_app_auth(args.repo)
     wake_event = threading.Event()
 
     if args.webhook_port > 0:

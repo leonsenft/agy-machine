@@ -320,6 +320,49 @@ class WatcherTests(unittest.TestCase):
         )
         self.assertNotIn("cargo", prompt.lower())
 
+    def test_gh_app_auth_repo_scoping(self) -> None:
+        with (
+            mock.patch("shutil.which", return_value="/usr/bin/gh"),
+            mock.patch("subprocess.run") as mrun,
+        ):
+            mrun.return_value = mock.Mock(returncode=0, stdout="ok", stderr="")
+            self.assertTrue(watcher.has_gh_app_auth("octocat/example-repo"))
+            mrun.assert_called_once_with(
+                ["gh", "app-auth", "test", "--repo", "github.com/octocat/example-repo"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+
+            mrun.reset_mock()
+            mrun.return_value = mock.Mock(returncode=1, stdout="", stderr="no matching app")
+            self.assertFalse(watcher.has_gh_app_auth("octocat/other-repo"))
+
+        graphql_resp = json.dumps(
+            {
+                "data": {
+                    "repository": {
+                        "defaultBranchRef": {"name": "main"},
+                        "pullRequests": {"nodes": []},
+                    }
+                }
+            }
+        )
+        with mock.patch("subprocess.run") as mrun:
+            mrun.return_value = mock.Mock(returncode=0, stdout=graphql_resp, stderr="")
+            default_branch, prs = watcher.fetch_open_prs(
+                "octocat", "example-repo", use_app_auth=True, workspace="/nonexistent-dir"
+            )
+            self.assertEqual(default_branch, "main")
+            self.assertEqual(prs, [])
+            called_cmd = mrun.call_args.args[0]
+            self.assertEqual(
+                called_cmd[:6],
+                ["gh", "app-auth", "exec", "--repo", "github.com/octocat/example-repo", "--"],
+            )
+            self.assertIsNone(mrun.call_args.kwargs["cwd"])
+
 
 if __name__ == "__main__":
     unittest.main()
