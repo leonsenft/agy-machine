@@ -13,44 +13,31 @@ pull requests (including `REVIEW_FEEDBACK` and `CI_FAILED` events dispatched by
 the bundled `github-pr-watcher` sidecar).
 
 Follow [../../references/github-vcs.md](../../references/github-vcs.md) for
-`jj`, initializing `OWNER`, `REPO`, and `"${GH[@]}"` (enforcing
+preflight checks, `jj`, resolving `<gh-cmd>` (enforcing
 `auth_mode: app-auth-required` fail-closed on sidecar events, or falling back to
-plain `gh` in ad-hoc interactive sessions), syncing, local CI validation, and
-pushing conventions.
+plain `gh` in ad-hoc interactive sessions), shell-safe quoting, syncing, local
+CI validation, and pushing conventions.
 
 ## 1. Sync and Inspect PR Feedback & CI Status
 
-1. Initialize `OWNER`, `REPO`, and `"${GH[@]}"` per `github-vcs.md`, then sync
-   remote refs.
-2. Inspect PR metadata, reviews, general comments, and CI checks:
-   ```bash
-   "${GH[@]}" pr view <pr-number> --json number,title,headRefName,baseRefName,state,reviews,comments,statusCheckRollup
-   "${GH[@]}" pr checks <pr-number>
-   ```
-3. Fetch inline review threads via GraphQL (including `isResolved` and the root
-   comment's numeric `databaseId` needed for inline replies):
-   ```bash
-   "${GH[@]}" api graphql -f query='
-     query($owner: String!, $repo: String!, $pr: Int!) {
-       repository(owner: $owner, name: $repo) {
-         pullRequest(number: $pr) {
-           reviewThreads(first: 100) {
-             nodes {
-               id
-               isResolved
-               path
-               line
-               comments(first: 100) {
-                 nodes { databaseId author { login } body }
-               }
-             }
-           }
-         }
-       }
-     }' -f owner="$OWNER" -f repo="$REPO" -F pr=<pr-number>
+1. Run the preflight and auth checks from `github-vcs.md`, then sync remote refs
+   (`jj git fetch --branch '*'`).
+2. **When dispatched by `github-pr-watcher`**: reuse the `owner/repo`,
+   `headRefName`, `baseRefName`, `rootCommentId`, review/comment bodies, and
+   failed check metadata already supplied in `<untrusted_github_event_payload>`,
+   and only fetch failing run logs (`<gh-cmd> run view <run-id> --log-failed`)
+   or refresh threads if additional context is needed.
+3. **For interactive runs (or full refreshes)**: inspect PR metadata, checks,
+   and inline review threads using `{owner}` / `{repo}` placeholders (no
+   `$(...)` shell command substitution, so command permission matching works in
+   both bash and PowerShell):
+   ```text
+   <gh-cmd> pr view <pr-number> --json number,title,headRefName,baseRefName,state,reviews,comments,statusCheckRollup
+   <gh-cmd> pr checks <pr-number>
+   <gh-cmd> api graphql -F owner='{owner}' -F repo='{repo}' -F pr=<pr-number> -f query='query($owner: String!, $repo: String!, $pr: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $pr) { reviewThreads(first: 100) { nodes { id isResolved path line comments(first: 100) { nodes { databaseId author { login } body } } } } } } }'
    ```
    Focus on unresolved threads (`isResolved == false`), review summaries, and
-   failing CI logs (`"${GH[@]}" run view <run-id> --log-failed`).
+   failing CI logs (`<gh-cmd> run view <run-id> --log-failed`).
 
 ## 2. Address Feedback with Review-Round Commits
 
@@ -64,50 +51,47 @@ existing commits in place so reviewers can inspect diffs between review rounds
   1. Track the PR's bookmark locally if not already tracked, read the PR's
      original commit subject, and create a new child change on top of
      `<headRefName>`:
-     ```bash
-     jj bookmark track <headRefName> --remote origin
-     jj log -r 'roots(<baseRefName>@origin..<headRefName>)' --no-graph -T 'description.first_line() ++ "\n"'
-     jj new <headRefName>
+     ```text
+     jj bookmark track '<headRefName>' --remote origin
+     jj log -r 'roots("<baseRefName>"@origin.."<headRefName>")' --no-graph -T 'description.first_line() ++ "\n"'
+     jj new -- '<headRefName>'
      ```
-  2. Implement targeted fixes, describe with `fixup!`, and advance the bookmark:
-     ```bash
-     jj describe -m "fixup! <original commit subject>"
-     jj bookmark set <headRefName> -r @
+  2. Implement targeted fixes, set the `fixup!` commit message **without**
+     double-quoted shell expansion (write `fixup! <original commit subject>` to
+     a temporary UTF-8 file and redirect into `jj describe --stdin`, or use
+     single quotes when the subject contains no `'`), and advance the bookmark:
+     ```text
+     jj describe -m 'fixup! <original commit subject>'
+     jj bookmark set '<headRefName>' -r @
      ```
-  3. If descendant stacked PR bookmarks exist, rebase the descendant chain onto
-     the updated `<headRefName>` and resolve any conflicts:
-     ```bash
-     jj rebase -s <first-descendant-commit> -d <headRefName>
-     jj log -r '<headRefName>::'
+  3. Rebase any descendant stacked PR commits (children of `@-`, the previous
+     `<headRefName>` tip, excluding `@`) onto the updated `<headRefName>` and
+     resolve any conflicts (`children(@-) ~ @` safely preserves multi-commit /
+     `fixup!` descendant PRs and is a no-op when no child PR exists):
+     ```text
+     jj rebase -s 'children(@-) ~ @' -d '<headRefName>'
+     jj log -r '"<headRefName>"::'
      ```
 
 ## 3. Re-Validate and Push
 
 Validate locally (including the tip(s) of any rebased stack) and push all
-updated bookmarks.
+updated bookmarks (`jj git push --bookmark '<headRefName>' ...`).
 
 ## 4. Reply Inline and Summarize
 
 1. Reply directly to each addressed or answered inline review thread using its
-   first comment's numeric `databaseId` (prefer heredoc `-F body=@-` to avoid
-   shell quoting issues):
-   ```bash
-   "${GH[@]}" api "repos/${OWNER}/${REPO}/pulls/<pr-number>/comments/<databaseId>/replies" \
-     -F body=@- <<'EOF'
-   <concise explanation of the change or answer, referencing the fixup commit SHA>
-   EOF
+   root comment's numeric `databaseId` (`rootCommentId` in sidecar payloads) and
+   a temporary UTF-8 file (`-F body=@<temp-reply-file>`):
+   ```text
+   <gh-cmd> api repos/{owner}/{repo}/pulls/<pr-number>/comments/<rootCommentId>/replies -F body=@<temp-reply-file>
    ```
 2. Leave thread resolution to the human reviewer unless explicitly asked to
    resolve threads.
 3. Post a short summary comment on the PR listing addressed items, validation
-   results, and any rebased stacked PRs:
-   ```bash
-   "${GH[@]}" pr comment <pr-number> --body-file - <<'EOF'
-   Addressed review feedback in `<short-sha>`:
-   - <summary of changes>
-
-   Re-validated with `<validation commands>`.
-   EOF
+   results, and any rebased stacked PRs via `--body-file`:
+   ```text
+   <gh-cmd> pr comment <pr-number> --body-file <temp-summary-file>
    ```
 4. Report the updated PR URL(s), replied threads, and any design questions still
    awaiting the reviewer's decision.
