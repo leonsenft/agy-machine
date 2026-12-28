@@ -34,7 +34,7 @@
     },
     {
       "key": "BOT_LOGIN",
-      "description": "GitHub App bot login to ignore when detecting human feedback (with or without [bot]).",
+      "description": "Required GitHub App bot login whose open PRs are watched and whose own comments are ignored (with or without [bot]).",
       "string_arg": {
         "placeholder": "my-agent"
       }
@@ -49,7 +49,7 @@
     },
     {
       "key": "GITHUB_WEBHOOK_SECRET",
-      "description": "Shared HMAC secret configured in your GitHub App Webhook settings (required when WEBHOOK_PORT > 0; optional when 0).",
+      "description": "Shared HMAC secret configured in your GitHub App Webhook settings when WEBHOOK_PORT > 0 (enter 'disabled' when WEBHOOK_PORT is 0).",
       "string_arg": {
         "placeholder": "openssl rand -hex 32"
       }
