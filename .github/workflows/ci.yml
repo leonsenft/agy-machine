@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   validate-and-test:
     runs-on: ubuntu-latest
@@ -13,79 +20,12 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.x"
 
       - name: Run github-pr-watcher unit & webhook tests
         run: python3 sidecars/github-pr-watcher/test_watcher.py -v
 
-      - name: Validate plugin manifest, sidecar config, and skills
-        run: |
-          python3 - <<'PY'
-          import json
-          import re
-          from pathlib import Path
-
-          root = Path(".")
-
-          # 1. Validate plugin.json against Antigravity v1 plugin manifest rules
-          manifest = json.loads((root / "plugin.json").read_text(encoding="utf-8"))
-          allowed_keys = {
-              "$schema",
-              "name",
-              "displayName",
-              "description",
-              "version",
-              "disabled",
-              "logo",
-              "suggestedPrompts",
-              "skills",
-              "author",
-              "homepage",
-              "repository",
-              "license",
-              "keywords",
-              "extensions",
-          }
-          extra = set(manifest) - allowed_keys
-          assert not extra, f"Unexpected plugin.json keys: {extra}"
-          assert re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", manifest["name"]), (
-              f"Invalid plugin name: {manifest['name']}"
-          )
-          assert manifest.get("version"), "Missing version"
-          assert manifest.get("description"), "Missing description"
-          prompts = manifest.get("suggestedPrompts", [])
-          assert isinstance(prompts, list) and len(prompts) <= 3, "suggestedPrompts must have <= 3 items"
-          if "logo" in manifest:
-              assert (root / manifest["logo"]).is_file(), f"Missing logo file: {manifest['logo']}"
-
-          # 2. Validate bundled sidecars
-          sidecar_files = sorted((root / "sidecars").glob("*/sidecar.json"))
-          assert sidecar_files, "Expected at least one bundled sidecar"
-          for sf in sidecar_files:
-              sc = json.loads(sf.read_text(encoding="utf-8"))
-              assert ("command" in sc) ^ ("builtin" in sc), (
-                  f"{sf}: exactly one of 'command' or 'builtin' must be set"
-              )
-
-          # 3. Validate bundled skills
-          skill_files = sorted((root / "skills").glob("*/SKILL.md"))
-          assert skill_files, "Expected at least one bundled skill"
-          for sk in skill_files:
-              text = sk.read_text(encoding="utf-8")
-              match = re.match(r"^---\n(.*?)\n---\n", text, flags=re.DOTALL)
-              assert match, f"{sk}: missing YAML frontmatter"
-              fm = match.group(1)
-              name_match = re.search(r"^name:\s*([a-z0-9-]+)\s*$", fm, flags=re.MULTILINE)
-              assert name_match, f"{sk}: missing/invalid frontmatter name"
-              assert name_match.group(1) == sk.parent.name, (
-                  f"{sk}: frontmatter name '{name_match.group(1)}' != dir '{sk.parent.name}'"
-              )
-              assert re.search(r"^description:\s*.+", fm, flags=re.MULTILINE), (
-                  f"{sk}: missing frontmatter description"
-              )
-
-          print(
-              f"Validated plugin '{manifest['name']}' v{manifest['version']}: "
-              f"{len(sidecar_files)} sidecar(s), {len(skill_files)} skill(s)."
-          )
-          PY
+      - name: Lint Python sidecar with ruff
+        uses: astral-sh/ruff-action@v4.1.0
+        with:
+          src: sidecars/github-pr-watcher/

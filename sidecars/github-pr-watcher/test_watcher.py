@@ -8,6 +8,7 @@ import hmac
 import http.client
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -1212,6 +1213,223 @@ class WatcherTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_normalize_login_strips_bot_suffix(self) -> None:
+        self.assertEqual(watcher.normalize_login(" My-Agent[bot] "), "my-agent")
+
+    def test_normalize_workspace_path_decodes_file_uri(self) -> None:
+        self.assertEqual(
+            watcher.normalize_workspace_path("file:///home/user/my%20repo"),
+            "/home/user/my repo",
+        )
+
+    def test_summarize_checks_returns_none_when_rollup_missing(self) -> None:
+        pr = make_pr()
+        pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = None
+        self.assertEqual(watcher.summarize_checks(pr), ("NONE", []))
+
+    def test_summarize_checks_returns_pending_for_pending_status_context(self) -> None:
+        pr = make_pr(
+            rollup_state="PENDING",
+            checks=[
+                {
+                    "__typename": "StatusContext",
+                    "context": "ci/build",
+                    "state": "PENDING",
+                    "targetUrl": "https://example.com/p",
+                }
+            ],
+        )
+        self.assertEqual(watcher.summarize_checks(pr), ("PENDING", []))
+
+    def test_summarize_checks_returns_failure_for_error_status_context(self) -> None:
+        pr = make_pr(
+            rollup_state="ERROR",
+            checks=[
+                {
+                    "__typename": "StatusContext",
+                    "context": "ci/build",
+                    "state": "ERROR",
+                    "targetUrl": "https://example.com/e",
+                }
+            ],
+        )
+        st, failed = watcher.summarize_checks(pr)
+        self.assertEqual(st, "FAILURE")
+        self.assertEqual(failed[0]["name"], "ci/build")
+
+    def test_summarize_checks_treats_skipped_check_as_success(self) -> None:
+        pr = make_pr(
+            checks=[
+                {
+                    "__typename": "CheckRun",
+                    "name": "Optional",
+                    "status": "COMPLETED",
+                    "conclusion": "SKIPPED",
+                    "detailsUrl": "https://example.com/s",
+                }
+            ]
+        )
+        self.assertEqual(watcher.summarize_checks(pr), ("SUCCESS", []))
+
+    def test_summarize_checks_treats_neutral_check_as_success(self) -> None:
+        pr = make_pr(
+            checks=[
+                {
+                    "__typename": "CheckRun",
+                    "name": "Info",
+                    "status": "COMPLETED",
+                    "conclusion": "NEUTRAL",
+                    "detailsUrl": "https://example.com/n",
+                }
+            ]
+        )
+        self.assertEqual(watcher.summarize_checks(pr), ("SUCCESS", []))
+
+    def test_summarize_checks_treats_timed_out_check_as_failure(self) -> None:
+        pr = make_pr(
+            checks=[
+                {
+                    "__typename": "CheckRun",
+                    "name": "SlowSuite",
+                    "status": "COMPLETED",
+                    "conclusion": "TIMED_OUT",
+                    "detailsUrl": "https://example.com/t",
+                }
+            ]
+        )
+        st, failed = watcher.summarize_checks(pr)
+        self.assertEqual(st, "FAILURE")
+        self.assertEqual(failed[0]["conclusion"], "TIMED_OUT")
+
+    def test_snapshot_only_records_state_without_emitting_events(self) -> None:
+        pr = make_pr(
+            number=50,
+            reviews=[
+                {
+                    "databaseId": 50,
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-26T04:00:00Z",
+                    "author": {"login": "octocat"},
+                    "authorAssociation": "OWNER",
+                    "authorCanPushToRepository": True,
+                    "body": "",
+                }
+            ],
+            comments=[
+                {
+                    "databaseId": 500,
+                    "author": {"login": "octocat"},
+                    "authorAssociation": "OWNER",
+                    "createdAt": "2026-12-26T03:00:00Z",
+                    "body": "Old comment",
+                }
+            ],
+        )
+        pr_state = watcher.get_pr_state({"prs": {}}, "50")
+
+        events = watcher.evaluate_pr("main", pr, pr_state, "my-agent", snapshot_only=True)
+        self.assertEqual(events, [])
+        self.assertTrue(pr_state["initialized"])
+        self.assertIn(500, pr_state["seen_issue_comment_ids"])
+
+    def test_new_pr_level_comment_triggers_review_feedback(self) -> None:
+        pr = make_pr(
+            number=50,
+            comments=[
+                {
+                    "databaseId": 500,
+                    "author": {"login": "octocat"},
+                    "authorAssociation": "OWNER",
+                    "createdAt": "2026-12-26T03:00:00Z",
+                    "body": "Old comment",
+                },
+                {
+                    "databaseId": 501,
+                    "author": {"login": "octocat"},
+                    "authorAssociation": "OWNER",
+                    "createdAt": "2026-12-26T05:00:00Z",
+                    "body": "Please add a doc comment",
+                },
+            ],
+        )
+        pr_state = watcher.get_pr_state({"prs": {}}, "50")
+        pr_state["initialized"] = True
+        pr_state["seen_issue_comment_ids"] = [500]
+
+        events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
+        self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
+        self.assertEqual([c["databaseId"] for c in events[0]["details"]["prComments"]], [501])
+
+    def test_draft_pr_blocks_ready_to_merge(self) -> None:
+        pr = make_pr(
+            number=51,
+            is_draft=True,
+            reviews=[
+                {
+                    "databaseId": 50,
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-26T04:00:00Z",
+                    "author": {"login": "octocat"},
+                    "authorAssociation": "OWNER",
+                    "authorCanPushToRepository": True,
+                    "body": "",
+                }
+            ],
+        )
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state({"prs": {}}, "51"), "my-agent")
+        self.assertEqual(events, [])
+
+    def test_ready_to_merge_allowed_when_merge_state_has_hooks(self) -> None:
+        pr = make_pr(
+            number=52,
+            merge_state_status="HAS_HOOKS",
+            reviews=[
+                {
+                    "databaseId": 50,
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-26T04:00:00Z",
+                    "author": {"login": "octocat"},
+                    "authorAssociation": "OWNER",
+                    "authorCanPushToRepository": True,
+                    "body": "",
+                }
+            ],
+        )
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state({"prs": {}}, "52"), "my-agent")
+        self.assertEqual([e["type"] for e in events], ["READY_TO_MERGE"])
+
+    def test_sidecar_json_declares_all_referenced_template_vars(self) -> None:
+        manifest_path = Path(__file__).resolve().parent / "sidecar.json"
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        declared = {arg["key"] for arg in data.get("arguments", []) if "key" in arg}
+        referenced_sections = [
+            data.get("args", []),
+            data.get("env", {}),
+            data.get("agent_permissions", {}),
+        ]
+        referenced = set(re.findall(r"\$\{([A-Z0-9_]+)\}", json.dumps(referenced_sections)))
+        self.assertEqual(referenced - declared, set())
+
+    def test_sidecar_json_args_parse_with_watcher_cli(self) -> None:
+        manifest_path = Path(__file__).resolve().parent / "sidecar.json"
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        sample_values: dict[str, str] = {}
+        for arg in data.get("arguments", []):
+            key = arg["key"]
+            string_arg = arg.get("string_arg") or {}
+            sample_values[key] = (
+                string_arg.get("default_value")
+                or string_arg.get("placeholder")
+                or "/tmp/workspace"
+            )
+        argv = [
+            re.sub(r"\$\{([A-Z0-9_]+)\}", lambda m: sample_values[m.group(1)], token)
+            for token in data["args"]
+        ]
+        with mock.patch.object(sys, "argv", argv):
+            parsed = watcher.parse_args()
+        self.assertIsInstance(parsed, watcher.argparse.Namespace)
 
 
 if __name__ == "__main__":
