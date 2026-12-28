@@ -1753,6 +1753,13 @@ class WatcherTests(unittest.TestCase):
         referenced = set(re.findall(r"\$\{([A-Z0-9_]+)\}", json.dumps(referenced_sections)))
         self.assertEqual(referenced - declared, set())
 
+    def test_sidecar_json_avoids_workspace_uri_in_file_path_grants(self) -> None:
+        manifest_path = Path(__file__).resolve().parent / "sidecar.json"
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        grants = (data.get("agent_permissions") or {}).get("access_grants") or []
+        for grant in grants:
+            self.assertFalse(grant.startswith("read_file(${WORKSPACE}"))
+            self.assertFalse(grant.startswith("write_file(${WORKSPACE}"))
 
     def test_sidecar_json_args_parse_with_watcher_cli(self) -> None:
         manifest_path = Path(__file__).resolve().parent / "sidecar.json"
@@ -1773,6 +1780,7 @@ class WatcherTests(unittest.TestCase):
         with mock.patch.object(sys, "argv", argv):
             parsed = watcher.parse_args()
         self.assertEqual(parsed.model, "gemini-pro-orchestrator")
+        self.assertEqual(parsed.webhook_port, 0)
 
 
 if __name__ == "__main__":
