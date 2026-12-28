@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -24,6 +25,8 @@ def make_pr(
     head: str = "feat/part-1",
     head_oid: str = "abc123",
     is_draft: bool = False,
+    is_cross_repo: bool = False,
+    author: str = "my-agent",
     mergeable: str = "MERGEABLE",
     review_decision: str | None = None,
     reviews: list | None = None,
@@ -38,6 +41,8 @@ def make_pr(
         "url": f"https://github.com/octocat/example-repo/pull/{number}",
         "state": "OPEN",
         "isDraft": is_draft,
+        "isCrossRepository": is_cross_repo,
+        "author": {"login": author} if author else None,
         "baseRefName": base,
         "headRefName": head,
         "headRefOid": head_oid,
@@ -492,6 +497,125 @@ class WatcherTests(unittest.TestCase):
             ],
         )
         self.assertNotIn("cargo", prompt.lower())
+        self.assertIn("<untrusted_github_event_payload>", prompt)
+        self.assertIn("</untrusted_github_event_payload>", prompt)
+        self.assertIn("untrusted GitHub data", prompt)
+
+    def test_is_watched_pr_rejects_cross_repo_forks(self) -> None:
+        fork_pr = make_pr(number=30, author="my-agent", is_cross_repo=True)
+        self.assertFalse(watcher.is_watched_pr(fork_pr, "my-agent"))
+        self.assertFalse(watcher.is_watched_pr(fork_pr, ""))
+        self.assertFalse(watcher.is_watched_pr(fork_pr, "my-agent", pr_filter={30}))
+
+    def test_is_watched_pr_filters_by_bot_login(self) -> None:
+        other_author_pr = make_pr(number=31, author="teammate")
+        bot_pr = make_pr(number=32, author="my-agent[bot]")
+        self.assertFalse(watcher.is_watched_pr(other_author_pr, "my-agent"))
+        self.assertTrue(watcher.is_watched_pr(bot_pr, "my-agent"))
+        self.assertTrue(watcher.is_watched_pr(other_author_pr, ""))
+
+    def test_is_watched_pr_honors_explicit_pr_filter(self) -> None:
+        other_author_pr = make_pr(number=31, author="teammate")
+        bot_pr = make_pr(number=32, author="my-agent[bot]")
+        self.assertTrue(watcher.is_watched_pr(other_author_pr, "my-agent", pr_filter={31}))
+        self.assertFalse(watcher.is_watched_pr(bot_pr, "my-agent", pr_filter={31}))
+
+    def test_run_cycle_skips_unwatched_prs_by_default(self) -> None:
+        failing_check = [
+            {
+                "__typename": "CheckRun",
+                "name": "CI",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://example.com/fail",
+            }
+        ]
+        fork_pr = make_pr(
+            number=30,
+            author="my-agent",
+            is_cross_repo=True,
+            head_oid="sha_fork_fail",
+            rollup_state="FAILURE",
+            checks=failing_check,
+        )
+        other_author_pr = make_pr(
+            number=31,
+            author="teammate",
+            head_oid="sha_other_fail",
+            rollup_state="FAILURE",
+            checks=failing_check,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            with (
+                mock.patch.object(watcher, "fetch_open_prs", return_value=("main", [fork_pr, other_author_pr])),
+                mock.patch.object(watcher, "dispatch_to_agentapi") as mdispatch,
+            ):
+                dispatched = watcher.run_cycle(
+                    owner="octocat",
+                    repo="example-repo",
+                    repo_nwo="octocat/example-repo",
+                    workspace="/tmp/example-repo",
+                    state_path=state_path,
+                    bot_login="my-agent",
+                    pr_filter=set(),
+                    use_app_auth=False,
+                    snapshot_only=False,
+                    dry_run=False,
+                )
+            self.assertEqual(dispatched, 0)
+            mdispatch.assert_not_called()
+
+    def test_run_cycle_explicit_pr_filter_allows_same_origin_only(self) -> None:
+        failing_check = [
+            {
+                "__typename": "CheckRun",
+                "name": "CI",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://example.com/fail",
+            }
+        ]
+        fork_pr = make_pr(
+            number=30,
+            author="my-agent",
+            is_cross_repo=True,
+            head_oid="sha_fork_fail",
+            rollup_state="FAILURE",
+            checks=failing_check,
+        )
+        other_author_pr = make_pr(
+            number=31,
+            author="teammate",
+            head_oid="sha_other_fail",
+            rollup_state="FAILURE",
+            checks=failing_check,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            with (
+                mock.patch.object(watcher, "fetch_open_prs", return_value=("main", [fork_pr, other_author_pr])),
+                mock.patch.object(
+                    watcher, "dispatch_to_agentapi", return_value=("new-conversation", "conv-31")
+                ) as mdispatch,
+            ):
+                dispatched = watcher.run_cycle(
+                    owner="octocat",
+                    repo="example-repo",
+                    repo_nwo="octocat/example-repo",
+                    workspace="/tmp/example-repo",
+                    state_path=state_path,
+                    bot_login="my-agent",
+                    pr_filter={30, 31},
+                    use_app_auth=False,
+                    snapshot_only=False,
+                    dry_run=False,
+                )
+            self.assertEqual(dispatched, 1)
+            mdispatch.assert_called_once()
+            self.assertIn("PR #31", mdispatch.call_args.args[1])
 
 
 if __name__ == "__main__":
