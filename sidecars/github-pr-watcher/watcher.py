@@ -145,6 +145,8 @@ WAKE_WEBHOOK_EVENTS = {
     "workflow_run",
 }
 TRUSTED_COMMENT_ASSOCIATIONS = {"OWNER", "COLLABORATOR", "MEMBER"}
+MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
+WEBHOOK_SOCKET_TIMEOUT_SECS = 15.0
 
 
 def log(msg: str) -> None:
@@ -639,15 +641,26 @@ def dispatch_to_agentapi(
 
 def verify_github_signature(secret: str, payload: bytes, sig_header: str | None) -> bool:
     if not secret:
-        return True
+        return False
     if not sig_header or not sig_header.startswith("sha256="):
         return False
     expected = "sha256=" + hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, sig_header.strip())
 
 
-def start_webhook_server(port: int, secret: str, wake_event: threading.Event) -> http.server.ThreadingHTTPServer:
+def start_webhook_server(
+    port: int,
+    secret: str,
+    wake_event: threading.Event,
+    *,
+    max_body_bytes: int = MAX_WEBHOOK_BODY_BYTES,
+) -> http.server.ThreadingHTTPServer:
+    if not secret:
+        raise ValueError("GITHUB_WEBHOOK_SECRET must be configured when the webhook server is enabled")
+
     class Handler(http.server.BaseHTTPRequestHandler):
+        timeout = WEBHOOK_SOCKET_TIMEOUT_SECS
+
         def do_GET(self) -> None:  # noqa: N802
             if self.path.rstrip("/") == "/health":
                 self.send_response(200)
@@ -660,7 +673,30 @@ def start_webhook_server(port: int, secret: str, wake_event: threading.Event) ->
             self.wfile.write(b"not found\n")
 
         def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length", "0"))
+            raw_length = self.headers.get("Content-Length")
+            if raw_length is None:
+                self.send_response(411)
+                self.end_headers()
+                self.wfile.write(b"missing content-length\n")
+                return
+            try:
+                length = int(raw_length)
+            except ValueError:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b"invalid content-length\n")
+                return
+            if length < 0:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b"invalid content-length\n")
+                return
+            if length > max_body_bytes:
+                self.send_response(413)
+                self.end_headers()
+                self.wfile.write(b"payload too large\n")
+                return
+
             body = self.rfile.read(length)
             sig = self.headers.get("X-Hub-Signature-256")
             if not verify_github_signature(secret, body, sig):
@@ -690,7 +726,8 @@ def start_webhook_server(port: int, secret: str, wake_event: threading.Event) ->
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    log(f"Webhook listener active on http://127.0.0.1:{port} (HMAC verified: {bool(secret)})")
+    actual_port = server.server_address[1]
+    log(f"Webhook listener active on http://127.0.0.1:{actual_port} (HMAC verified)")
     return server
 
 
@@ -777,6 +814,13 @@ def main() -> int:
     if "/" not in args.repo:
         log(f"Invalid --repo '{args.repo}': expected owner/repo")
         return 2
+    webhook_secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "").strip()
+    if args.webhook_port > 0 and not webhook_secret:
+        log(
+            f"GITHUB_WEBHOOK_SECRET must be set when --webhook-port ({args.webhook_port}) > 0 "
+            "(set --webhook-port 0 to disable the webhook listener)."
+        )
+        return 2
     owner, repo = args.repo.split("/", 1)
     workspace = normalize_workspace_path(args.workspace)
     state_path = args.state_file or default_state_file()
@@ -786,8 +830,7 @@ def main() -> int:
     wake_event = threading.Event()
 
     if args.webhook_port > 0:
-        secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "")
-        start_webhook_server(args.webhook_port, secret, wake_event)
+        start_webhook_server(args.webhook_port, webhook_secret, wake_event)
 
     log(
         f"Started watching {args.repo} (interval={args.interval}s, app_auth={use_app_auth}, "
