@@ -13,24 +13,24 @@ pull requests (including `REVIEW_FEEDBACK` and `CI_FAILED` events dispatched by
 the bundled `github-pr-watcher` sidecar).
 
 Follow [../../references/github-vcs.md](../../references/github-vcs.md) for
-`jj`, `gh-app-auth`, syncing, local CI validation, and pushing conventions.
+`jj`, initializing `OWNER`, `REPO`, and `"${GH[@]}"` (enforcing
+`auth_mode: app-auth-required` fail-closed on sidecar events, or falling back to
+plain `gh` in ad-hoc interactive sessions), syncing, local CI validation, and
+pushing conventions.
 
 ## 1. Sync and Inspect PR Feedback & CI Status
 
-1. Sync remote refs.
+1. Initialize `OWNER`, `REPO`, and `"${GH[@]}"` per `github-vcs.md`, then sync
+   remote refs.
 2. Inspect PR metadata, reviews, general comments, and CI checks:
    ```bash
-   gh app-auth exec -- gh pr view <pr-number> --json number,title,headRefName,baseRefName,state,reviews,comments,statusCheckRollup
-   gh app-auth exec -- gh pr checks <pr-number>
+   "${GH[@]}" pr view <pr-number> --json number,title,headRefName,baseRefName,state,reviews,comments,statusCheckRollup
+   "${GH[@]}" pr checks <pr-number>
    ```
 3. Fetch inline review threads via GraphQL (including `isResolved` and the root
    comment's numeric `databaseId` needed for inline replies):
    ```bash
-   REPO_NWO="$(gh app-auth exec -- gh repo view --json nameWithOwner -q .nameWithOwner)"
-   OWNER="${REPO_NWO%%/*}"
-   REPO="${REPO_NWO#*/}"
-
-   gh app-auth exec -- gh api graphql -f query='
+   "${GH[@]}" api graphql -f query='
      query($owner: String!, $repo: String!, $pr: Int!) {
        repository(owner: $owner, name: $repo) {
          pullRequest(number: $pr) {
@@ -50,7 +50,7 @@ Follow [../../references/github-vcs.md](../../references/github-vcs.md) for
      }' -f owner="$OWNER" -f repo="$REPO" -F pr=<pr-number>
    ```
    Focus on unresolved threads (`isResolved == false`), review summaries, and
-   failing CI logs (`gh app-auth exec -- gh run view <run-id> --log-failed`).
+   failing CI logs (`"${GH[@]}" run view <run-id> --log-failed`).
 
 ## 2. Address Feedback with Review-Round Commits
 
@@ -92,7 +92,7 @@ updated bookmarks.
    first comment's numeric `databaseId` (prefer heredoc `-F body=@-` to avoid
    shell quoting issues):
    ```bash
-   gh app-auth exec -- gh api "repos/${OWNER}/${REPO}/pulls/<pr-number>/comments/<databaseId>/replies" \
+   "${GH[@]}" api "repos/${OWNER}/${REPO}/pulls/<pr-number>/comments/<databaseId>/replies" \
      -F body=@- <<'EOF'
    <concise explanation of the change or answer, referencing the fixup commit SHA>
    EOF
@@ -102,7 +102,7 @@ updated bookmarks.
 3. Post a short summary comment on the PR listing addressed items, validation
    results, and any rebased stacked PRs:
    ```bash
-   gh app-auth exec -- gh pr comment <pr-number> --body-file - <<'EOF'
+   "${GH[@]}" pr comment <pr-number> --body-file - <<'EOF'
    Addressed review feedback in `<short-sha>`:
    - <summary of changes>
 

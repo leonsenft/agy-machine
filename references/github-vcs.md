@@ -7,26 +7,61 @@ Shared setup and workflow conventions for all skills in this plugin.
 Follow the repository's `AGENTS.md` / contributing rules. Use Jujutsu (`jj`)
 exclusively and never run raw `git` commands.
 
-## 2. GitHub App Bot Auth (`gh-app-auth`)
+## 2. GitHub Authentication (`gh-app-auth` vs. Plain `gh`)
 
-Check whether [`AmadeusITGroup/gh-app-auth`](https://github.com/AmadeusITGroup/gh-app-auth)
-is configured for the repository:
+Resolve the target repository's `OWNER` and `REPO` first (from the prompt, PR/issue
+URL, or `jj git remote list`), then configure the `GH` command prefix according
+to how the skill was invoked:
+
+### Unattended / Sidecar Mode (`auth_mode: app-auth-required`)
+
+When dispatched by `github-pr-watcher` (or any prompt specifying
+`auth_mode: app-auth-required`), **fail closed**—never fall back to plain `gh`
+or personal OAuth:
 
 ```bash
-gh app-auth test --repo github.com/<owner>/<repo>
+OWNER="<owner>"
+REPO="<repo>"
+
+gh app-auth test --repo "github.com/${OWNER}/${REPO}"
+GH=(gh app-auth exec --repo "github.com/${OWNER}/${REPO}" -- gh)
 ```
 
-- **When configured**: Prefix every repository `gh` command (issues, PRs,
-  reviews, comments, merges, REST/GraphQL API calls) with `gh app-auth exec --`
-  so actions are authored by `<bot-name>[bot]` rather than the user's personal
-  OAuth account.
+- If `gh-app-auth` is not installed or `gh app-auth test` fails, **abort
+  immediately** without posting comments, pushing commits, or merging PRs, and
+  report the authentication failure.
+- Ensure `gh app-auth gitconfig --sync` is configured before running
+  `jj git push`; if a push fails due to authentication, abort rather than
+  falling back to personal credentials.
+- Never run `gh project ...` commands in unattended mode (Projects v2 boards
+  require personal user OAuth).
+
+### Interactive / Ad-Hoc Mode (Default)
+
+When invoked directly by a user in an interactive prompt, use the configured
+GitHub App bot when available and fall back cleanly to plain `gh` when not
+configured (or when the user explicitly asks to act as their personal account):
+
+```bash
+OWNER="<owner>"
+REPO="<repo>"
+
+if gh app-auth test --repo "github.com/${OWNER}/${REPO}" >/dev/null 2>&1; then
+  GH=(gh app-auth exec --repo "github.com/${OWNER}/${REPO}" -- gh)
+else
+  GH=(gh)
+fi
+```
+
+### Shared `gh` Rules
+
+- Run every repository `gh` command (issues, PRs, reviews, comments, merges,
+  REST/GraphQL API calls) via `"${GH[@]}" ...`.
 - **VCS fetch/push**: `jj git fetch` and `jj git push` authenticate as the bot
-  automatically when `gh app-auth gitconfig --sync` is configured.
-- **Do not use `gh auth status`**: It queries `/user`, which returns HTTP 403
-  for GitHub App installation tokens.
-- **Fallback**: If `gh-app-auth` is not installed or has no matching app for
-  the repo, omit the `gh app-auth exec --` prefix in skill commands and run
-  plain `gh` directly (or ask the user if bot auth was expected).
+  automatically when `gh app-auth gitconfig --sync` is configured (or with the
+  user's git credentials in bot-less interactive sessions).
+- **Do not use `gh auth status` to verify bot auth**: It queries `/user`, which
+  returns HTTP 403 for GitHub App installation tokens.
 
 ## 3. Syncing Remote Refs
 

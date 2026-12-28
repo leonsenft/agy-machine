@@ -13,11 +13,15 @@ into the repository's default branch (including `READY_TO_MERGE` events
 dispatched by the bundled `github-pr-watcher` sidecar).
 
 Follow [../../references/github-vcs.md](../../references/github-vcs.md) for
-`jj`, `gh-app-auth`, syncing, local CI validation, and pushing conventions.
+`jj`, initializing `OWNER`, `REPO`, and `"${GH[@]}"` (enforcing
+`auth_mode: app-auth-required` fail-closed on sidecar events, or falling back to
+plain `gh` in ad-hoc interactive sessions), syncing, local CI validation, and
+pushing conventions.
 
 ## 1. Re-Verify All Merge Gates Live
 
-Before merging, re-verify **every** safety gate live via GraphQL / `gh pr view`:
+Initialize `OWNER`, `REPO`, and `"${GH[@]}"` per `github-vcs.md`, then re-verify
+**every** safety gate live via `"${GH[@]}" api graphql` / `"${GH[@]}" pr view`:
 
 - `baseRefName` equals the repository's default branch (typically `main`) —
   **never** auto-merge a stacked child PR into a parent PR branch.
@@ -34,15 +38,15 @@ If any gate is not satisfied, stop without merging and report which gate failed.
 
 1. Check for open child PRs targeting `<headRefName>`:
    ```bash
-   gh app-auth exec -- gh pr list --state open --base <headRefName> --json number,headRefName
+   "${GH[@]}" pr list --state open --base <headRefName> --json number,headRefName
    ```
 2. Squash-merge PR `#<pr>` with `--match-head-commit <headRefOid>` to prevent
    merging an unreviewed commit pushed mid-flight, then retarget any open child
    PRs still targeting `<headRefName>` to `<default-branch>`:
    ```bash
-   gh app-auth exec -- gh pr merge <pr> --squash --match-head-commit <headRefOid>
+   "${GH[@]}" pr merge <pr> --squash --match-head-commit <headRefOid>
    for child in <child-pr-numbers>; do
-     gh app-auth exec -- gh pr edit "$child" --base <default-branch>
+     "${GH[@]}" pr edit "$child" --base <default-branch>
    done
    ```
 
