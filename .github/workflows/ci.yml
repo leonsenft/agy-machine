@@ -13,7 +13,24 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  validate-and-test:
+  test-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.x"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run github-pr-watcher unit & webhook tests
+        run: python sidecars/github-pr-watcher/test_watcher.py -v
+
+  validate-plugin-and-lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,8 +39,50 @@ jobs:
         with:
           python-version: "3.x"
 
-      - name: Run github-pr-watcher unit & webhook tests
-        run: python3 sidecars/github-pr-watcher/test_watcher.py -v
+      - name: Validate plugin.json, SKILL.md frontmatter, and Markdown links
+        run: |
+          python - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          root = Path(".").resolve()
+          manifest = json.loads((root / "plugin.json").read_text(encoding="utf-8"))
+          allowed_keys = {
+              "$schema", "name", "displayName", "display_name", "description",
+              "version", "disabled", "logo", "suggestedPrompts", "suggested_prompts",
+              "skills", "author", "homepage", "repository", "license", "keywords",
+              "extensions",
+          }
+          unknown = set(manifest) - allowed_keys
+          assert not unknown, f"Unknown plugin.json keys: {sorted(unknown)}"
+          assert re.match(r"^[a-z0-9]+(-[a-z0-9]+)*$", manifest["name"]), "name must be kebab-case"
+          assert (root / manifest["logo"]).is_file(), f"Missing logo: {manifest['logo']}"
+          prompts = manifest.get("suggestedPrompts", [])
+          assert 1 <= len(prompts) <= 3 and all(isinstance(p, str) and p.strip() for p in prompts)
+
+          skill_dirs = sorted(p for p in (root / "skills").iterdir() if p.is_dir())
+          assert skill_dirs, "Expected at least one bundled skill"
+          for sdir in skill_dirs:
+              skill_md = sdir / "SKILL.md"
+              assert skill_md.is_file(), f"Missing {skill_md}"
+              raw = skill_md.read_text(encoding="utf-8")
+              m = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n(.*)$", raw, re.DOTALL)
+              assert m, f"Missing YAML frontmatter in {skill_md}"
+              fm, body = m.group(1), m.group(2)
+              assert len(body.encode("utf-8")) < 24000, f"Skill body >= 24KB in {skill_md}"
+              name_m = re.search(r"^name:\s*(\S+)\s*$", fm, re.MULTILINE)
+              assert name_m and name_m.group(1) == sdir.name, f"Skill name mismatch in {skill_md}"
+              assert "description:" in fm, f"Missing description in {skill_md}"
+
+          md_files = [root / "README.md", *root.glob("references/*.md"), *root.glob("skills/*/SKILL.md")]
+          link_re = re.compile(r"\[[^\]]+\]\((?!https?://|mailto:|#|antigravity://|customization://|conversation://)([^)#]+)")
+          for md in md_files:
+              for rel in link_re.findall(md.read_text(encoding="utf-8")):
+                  target = (md.parent / rel).resolve()
+                  assert target.exists(), f"Broken relative link '{rel}' in {md}"
+          print("Plugin manifest, skills, and relative links validated successfully.")
+          PY
 
       - name: Lint Python sidecar with ruff
         uses: astral-sh/ruff-action@v4.1.0
