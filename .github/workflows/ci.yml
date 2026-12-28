@@ -13,8 +13,12 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  validate-and-test:
-    runs-on: ubuntu-latest
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -23,7 +27,12 @@ jobs:
           python-version: "3.x"
 
       - name: Run github-pr-watcher unit & webhook tests
-        run: python3 sidecars/github-pr-watcher/test_watcher.py -v
+        run: python sidecars/github-pr-watcher/test_watcher.py -v
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Lint Python sidecar with ruff
         uses: astral-sh/ruff-action@v4.1.0
