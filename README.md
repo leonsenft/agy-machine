@@ -10,9 +10,9 @@ Built to start with end-to-end **Pull Request lifecycle automation** (watching o
 | :--- | :--- | :--- |
 | **Desktop Sidecar** | `sidecars/github-pr-watcher/` | Silent background daemon (stdlib-only Python 3) for the desktop Antigravity App. Listens for signed GitHub webhooks (plus a safety-net GraphQL poll) and invokes `agentapi new-conversation` / `agentapi send-message` only when actionable events arrive. |
 | **Issue Handoff Skill** | `skills/github-issue-handoff/` | Implement a GitHub issue or Projects v2 item, validate against the repo's CI suite, and open single-commit or stacked PRs with `jj`. |
-| **PR Review Responder Skill** | `skills/pr-review-responder/` | Inspect inline review threads & failing CI logs (including sidecar `REVIEW_FEEDBACK` / `CI_FAILED` events), push `fixup!` commits, rebase stacked PRs, re-validate, and reply inline as the bot. |
+| **PR Review Responder Skill** | `skills/pr-review-responder/` | Inspect inline review threads & failing CI logs (including sidecar `REVIEW_FEEDBACK` / `CI_FAILED` events), push `fixup!` commits, rebase stacked PRs, re-validate, and reply inline (as the bot when configured, or via plain `gh` interactively). |
 | **PR Merge Skill** | `skills/pr-merge/` | Re-verify approval, CI, and thread gates (manual or sidecar `READY_TO_MERGE`), execute stacked-safe squash-merges into the default branch, and retarget/rebase open child PRs. |
-| **Shared VCS & Auth Reference** | `references/github-vcs.md` | Shared `jj`, `gh-app-auth` bot authentication, syncing, local CI validation, and push conventions referenced by all skills. |
+| **Shared VCS & Auth Reference** | `references/github-vcs.md` | Shared `jj`, two-mode GitHub authentication (fail-closed `gh-app-auth` for sidecar runs vs. plain-`gh` fallback for interactive skills), syncing, local CI validation, and push conventions. |
 
 ## Architecture
 
@@ -43,7 +43,7 @@ GitHub App Webhook ──► Cloudflare Named Tunnel ──► 127.0.0.1:8787 (w
 - **Python 3.10+** (standard library only — no `pip install` needed).
 - **Jujutsu (`jj`)** initialized in your target repository checkout.
 - **GitHub CLI (`gh`)** authenticated for your target repository.
-- *(Optional, recommended)* **[`AmadeusITGroup/gh-app-auth`](https://github.com/AmadeusITGroup/gh-app-auth)** configured for a personal GitHub App so the agent authors commits, PRs, and review replies as `<your-bot>[bot]` (automatically detected by `watcher.py`).
+- **[`AmadeusITGroup/gh-app-auth`](https://github.com/AmadeusITGroup/gh-app-auth)** configured for a personal GitHub App so unattended runs author commits, PRs, and review replies as `<your-bot>[bot]` (**required** for the background `github-pr-watcher` sidecar; **optional** when running skills interactively in ad-hoc prompts with plain `gh`).
 - *(Optional, for instant push)* **`cloudflared`** with a free Cloudflare Named Tunnel on a domain you own.
 
 ## Quick Start
@@ -68,9 +68,9 @@ Because the bundled sidecar declares setup arguments and scoped `agent_permissio
 3. Fill in the **Set Up** dialog for **GitHub PR Watcher**:
    - `WORKSPACE`: Select your local repository checkout folder.
    - `REPO`: Target repository in `owner/repo` format.
-   - `BOT_LOGIN`: Your GitHub App bot login (e.g., `my-agent` — `[bot]` suffix is normalized automatically; leave blank if not using a bot account).
+   - `BOT_LOGIN`: Required GitHub App bot login (e.g., `my-agent` — `[bot]` suffix is normalized automatically). The sidecar only watches PRs authored by this bot and ignores the bot's own comments to prevent self-trigger loops.
    - `WEBHOOK_PORT`: Local HTTP port for signed GitHub webhooks (default `8787`; set `0` to disable webhook listener and use polling only).
-   - `GITHUB_WEBHOOK_SECRET`: Shared HMAC secret (e.g. `openssl rand -hex 32`) matching your GitHub App Webhook secret (required when `WEBHOOK_PORT` > 0; optional when `0`).
+   - `GITHUB_WEBHOOK_SECRET`: Shared HMAC secret (e.g. `openssl rand -hex 32`) matching your GitHub App Webhook secret when `WEBHOOK_PORT` > 0 (because the Set Up dialog requires every field to be non-empty, enter `disabled` when `WEBHOOK_PORT` is `0`).
    - `POLL_INTERVAL_SECS`: Safety-net GraphQL poll interval in seconds (default `300`).
 4. Review the scoped **Agent Permissions** (`read_file`, `write_file` limited to `${WORKSPACE}`, plus `gh`, `jj`) and click **Enable**.
 
