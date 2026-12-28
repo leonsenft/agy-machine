@@ -1069,6 +1069,96 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
         self.assertEqual(events[0]["details"]["threadComments"][0]["rootCommentId"], 1)
 
+    def test_should_wake_ignores_cross_repo_webhook(self) -> None:
+        payload = json.dumps(
+            {"action": "submitted", "repository": {"full_name": "octocat/other-repo"}}
+        ).encode()
+        self.assertFalse(
+            watcher.should_wake_for_webhook("pull_request_review", payload, target_repo="octocat/example-repo")
+        )
+
+    def test_should_wake_matches_target_repo_case_insensitively(self) -> None:
+        payload = json.dumps(
+            {"action": "submitted", "repository": {"full_name": "Octocat/Example-Repo"}}
+        ).encode()
+        self.assertTrue(
+            watcher.should_wake_for_webhook("pull_request_review", payload, target_repo="octocat/example-repo")
+        )
+
+    def test_should_wake_ignores_in_progress_check_run(self) -> None:
+        payload = json.dumps(
+            {"action": "in_progress", "repository": {"full_name": "octocat/example-repo"}}
+        ).encode()
+        self.assertFalse(
+            watcher.should_wake_for_webhook("check_run", payload, target_repo="octocat/example-repo")
+        )
+
+    def test_should_wake_allows_completed_check_run(self) -> None:
+        payload = json.dumps(
+            {"action": "completed", "repository": {"full_name": "octocat/example-repo"}}
+        ).encode()
+        self.assertTrue(
+            watcher.should_wake_for_webhook("check_run", payload, target_repo="octocat/example-repo")
+        )
+
+    def test_should_wake_ignores_non_pr_issue_comment(self) -> None:
+        payload = json.dumps({"action": "created", "issue": {"number": 5}}).encode()
+        self.assertFalse(
+            watcher.should_wake_for_webhook("issue_comment", payload, target_repo="")
+        )
+
+    def test_should_wake_allows_pr_issue_comment(self) -> None:
+        payload = json.dumps({"action": "created", "issue": {"number": 5, "pull_request": {}}}).encode()
+        self.assertTrue(
+            watcher.should_wake_for_webhook("issue_comment", payload, target_repo="")
+        )
+
+    def test_webhook_server_ignores_cross_repo_request(self) -> None:
+        secret = "filter-secret"
+        wake = threading.Event()
+        payload = json.dumps(
+            {"action": "submitted", "repository": {"full_name": "octocat/other-repo"}}
+        ).encode()
+        server = watcher.start_webhook_server(0, secret, wake, target_repo="octocat/example-repo")
+        port = server.server_address[1]
+        try:
+            sig = "sha256=" + hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/",
+                data=payload,
+                headers={"X-GitHub-Event": "pull_request_review", "X-Hub-Signature-256": sig},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 202)
+            self.assertFalse(wake.is_set())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_webhook_server_wakes_on_matching_repo_request(self) -> None:
+        secret = "filter-secret"
+        wake = threading.Event()
+        payload = json.dumps(
+            {"action": "submitted", "repository": {"full_name": "Octocat/Example-Repo"}}
+        ).encode()
+        server = watcher.start_webhook_server(0, secret, wake, target_repo="octocat/example-repo")
+        port = server.server_address[1]
+        try:
+            sig = "sha256=" + hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/",
+                data=payload,
+                headers={"X-GitHub-Event": "pull_request_review", "X-Hub-Signature-256": sig},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 202)
+            self.assertTrue(wake.is_set())
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
