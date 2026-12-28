@@ -156,6 +156,7 @@ WAKE_WEBHOOK_EVENTS = {
     "workflow_run",
 }
 TRUSTED_COMMENT_ASSOCIATIONS = {"OWNER", "COLLABORATOR", "MEMBER"}
+DISABLED_WEBHOOK_SECRET_PLACEHOLDERS = {"disabled", "unused", "none"}
 MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
 WEBHOOK_SOCKET_TIMEOUT_SECS = 15.0
 DEFAULT_BRANCH = "main"
@@ -207,14 +208,15 @@ def has_gh_app_auth(repo_nwo: str) -> bool:
 def fetch_open_prs(
     owner: str,
     repo: str,
-    use_app_auth: bool,
     workspace: str = "",
 ) -> tuple[str, list[dict[str, Any]]]:
-    base_cmd = (
-        ["gh", "app-auth", "exec", "--repo", f"github.com/{owner}/{repo}", "--"]
-        if use_app_auth
-        else []
-    ) + [
+    base_cmd = [
+        "gh",
+        "app-auth",
+        "exec",
+        "--repo",
+        f"github.com/{owner}/{repo}",
+        "--",
         "gh",
         "api",
         "graphql",
@@ -359,13 +361,16 @@ def summarize_checks(pr: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
 def is_trusted_commenter(item: dict[str, Any], bot_login: str) -> bool:
     """Return True if a review/comment author is allowed to trigger REVIEW_FEEDBACK.
 
-    Excludes ``bot_login`` (this watcher's own GitHub App bot) so the agent's
-    own inline replies and summary comments cannot re-trigger REVIEW_FEEDBACK in
-    an infinite loop. Non-bot authors must either have push access (on reviews)
-    or have an OWNER, COLLABORATOR, or MEMBER association with the repository.
+    Requires a non-empty ``bot_login`` and excludes it so the agent's own inline
+    replies and summary comments cannot re-trigger REVIEW_FEEDBACK in an infinite
+    loop. Non-bot authors must either have push access (on reviews) or have an
+    OWNER, COLLABORATOR, or MEMBER association with the repository.
     """
+    normalized_bot = normalize_login(bot_login)
+    if not normalized_bot:
+        return False
     author = normalize_login((item.get("author") or {}).get("login"))
-    if not author or author == bot_login:
+    if not author or author == normalized_bot:
         return False
     if bool(item.get("authorCanPushToRepository")):
         return True
@@ -377,10 +382,13 @@ def is_approved_by_collaborator(
     pr: dict[str, Any],
     bot_login: str,
 ) -> tuple[bool, list[str]]:
+    normalized_bot = normalize_login(bot_login)
+    if not normalized_bot:
+        return False, []
     latest_decisive: dict[str, str] = {}
     for rev in (pr.get("reviews") or {}).get("nodes") or []:
         author = normalize_login((rev.get("author") or {}).get("login"))
-        if not author or author == bot_login:
+        if not author or author == normalized_bot:
             continue
         if not bool(rev.get("authorCanPushToRepository")):
             continue
@@ -622,17 +630,21 @@ def is_watched_pr(
 ) -> bool:
     if bool(pr.get("isCrossRepository")):
         return False
+    normalized_bot = normalize_login(bot_login)
+    if not normalized_bot:
+        return False
     if pr_filter:
         return int(pr["number"]) in pr_filter
-    normalized_bot = normalize_login(bot_login)
-    if normalized_bot:
-        author = normalize_login((pr.get("author") or {}).get("login"))
-        if not author or author != normalized_bot:
-            return False
-    return True
+    author = normalize_login((pr.get("author") or {}).get("login"))
+    return bool(author) and author == normalized_bot
 
 
-def build_agent_prompt(repo: str, workspace: str, pr_events: list[dict[str, Any]]) -> str:
+def build_agent_prompt(
+    repo: str,
+    workspace: str,
+    pr_events: list[dict[str, Any]],
+    bot_login: str = "",
+) -> str:
     first = pr_events[0]
     pr_num = first["pr"]
     title = first["title"]
@@ -641,13 +653,17 @@ def build_agent_prompt(repo: str, workspace: str, pr_events: list[dict[str, Any]
     base_ref = first["baseRefName"]
     event_types = [e["type"] for e in pr_events]
     payload = json.dumps(pr_events, indent=2)
+    normalized_bot = normalize_login(bot_login)
 
     lines = [
         f"GitHub PR watcher event for {repo} PR #{pr_num}: {url}",
         f"Branch: `{head_ref}` -> `{base_ref}`",
         f"Workspace: `{workspace}`" if workspace else None,
+        "Execution mode: unattended sidecar (`auth_mode: app-auth-required`)",
+        f"Expected GitHub App bot: `{normalized_bot}[bot]`" if normalized_bot else None,
         f"Event(s): {', '.join(event_types)}",
         "",
+        f"- Auth requirement (`auth_mode: app-auth-required`): verify `gh app-auth test --repo github.com/{repo}` succeeds and run every repository `gh` command via `gh app-auth exec --repo github.com/{repo} -- gh ...`. Never fall back to plain `gh` or personal OAuth; if bot auth (or bot `jj git push` auth) fails, abort immediately without commenting, pushing, or merging.",
     ]
     if "REVIEW_FEEDBACK" in event_types or "CI_FAILED" in event_types:
         lines.append(
@@ -769,7 +785,7 @@ def start_webhook_server(
     max_body_bytes: int = MAX_WEBHOOK_BODY_BYTES,
     target_repo: str = "",
 ) -> http.server.ThreadingHTTPServer:
-    if not secret:
+    if not secret or secret.strip().lower() in DISABLED_WEBHOOK_SECRET_PLACEHOLDERS:
         raise ValueError("GITHUB_WEBHOOK_SECRET must be configured when the webhook server is enabled")
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -861,7 +877,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--bot-login",
         default="",
-        help="Bot login to watch authored PRs and ignore own comments (with or without [bot])",
+        help="Required GitHub App bot login to watch authored PRs and ignore own comments (with or without [bot])",
     )
     parser.add_argument(
         "--webhook-port",
@@ -889,14 +905,11 @@ def run_cycle(
     state_path: Path,
     bot_login: str,
     pr_filter: set[int],
-    use_app_auth: bool,
     snapshot_only: bool,
     dry_run: bool,
 ) -> int:
     state = load_state(state_path)
-    default_branch, open_prs = fetch_open_prs(
-        owner, repo, use_app_auth=use_app_auth, workspace=workspace
-    )
+    default_branch, open_prs = fetch_open_prs(owner, repo, workspace=workspace)
     open_numbers = set()
     dispatched = 0
 
@@ -920,7 +933,7 @@ def run_cycle(
             state["prs"][pr_key] = candidate_state
             continue
 
-        prompt = build_agent_prompt(repo_nwo, workspace, pr_events)
+        prompt = build_agent_prompt(repo_nwo, workspace, pr_events, bot_login=bot_login)
         try:
             action, conv_id = dispatch_to_agentapi(candidate_state, prompt, dry_run=dry_run)
         except Exception as exc:
@@ -952,11 +965,21 @@ def main() -> int:
     if "/" not in args.repo:
         log(f"Invalid --repo '{args.repo}': expected owner/repo")
         return 2
-    webhook_secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "").strip()
-    if args.webhook_port > 0 and not webhook_secret:
+    bot_login = normalize_login(args.bot_login)
+    if not bot_login:
         log(
-            f"GITHUB_WEBHOOK_SECRET must be set when --webhook-port ({args.webhook_port}) > 0 "
-            "(set --webhook-port 0 to disable the webhook listener)."
+            "Missing or empty --bot-login: a dedicated GitHub App bot login is required "
+            "(e.g. --bot-login my-agent)."
+        )
+        return 2
+    webhook_secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "").strip()
+    if args.webhook_port > 0 and (
+        not webhook_secret
+        or webhook_secret.lower() in DISABLED_WEBHOOK_SECRET_PLACEHOLDERS
+    ):
+        log(
+            "GITHUB_WEBHOOK_SECRET must be set to a real secret when --webhook-port "
+            f"({args.webhook_port}) > 0 (set --webhook-port 0 to disable the webhook listener)."
         )
         return 2
     owner, repo = args.repo.split("/", 1)
@@ -964,10 +987,15 @@ def main() -> int:
     if workspace and not Path(workspace).is_dir():
         log(f"Invalid --workspace '{workspace}': directory does not exist")
         return 2
+    if not has_gh_app_auth(args.repo):
+        log(
+            f"gh-app-auth check failed for github.com/{args.repo}: unattended sidecar requires "
+            f"GitHub App authentication (`gh app-auth test --repo github.com/{args.repo}`). "
+            "Refusing to fall back to personal OAuth."
+        )
+        return 2
     state_path = args.state_file or default_state_file()
-    bot_login = normalize_login(args.bot_login)
     pr_filter = set(args.prs or [])
-    use_app_auth = has_gh_app_auth(args.repo)
     wake_event = threading.Event()
     stop_event = threading.Event()
 
@@ -991,8 +1019,8 @@ def main() -> int:
         )
 
     log(
-        f"Started watching {args.repo} (interval={args.interval}s, app_auth={use_app_auth}, "
-        f"state={state_path})"
+        f"Started watching {args.repo} as {bot_login}[bot] "
+        f"(interval={args.interval}s, state={state_path})"
     )
 
     backoff = max(args.interval, 5)
@@ -1009,7 +1037,6 @@ def main() -> int:
                     state_path=state_path,
                     bot_login=bot_login,
                     pr_filter=pr_filter,
-                    use_app_auth=use_app_auth,
                     snapshot_only=args.snapshot,
                     dry_run=args.dry_run,
                 )
