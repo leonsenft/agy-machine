@@ -545,9 +545,74 @@ class WatcherTests(unittest.TestCase):
             mock.patch.object(
                 sys,
                 "argv",
-                ["watcher.py", "--repo", "octocat/example-repo", "--webhook-port", "8787"],
+                [
+                    "watcher.py",
+                    "--repo",
+                    "octocat/example-repo",
+                    "--bot-login",
+                    "my-agent",
+                    "--webhook-port",
+                    "8787",
+                ],
             ),
             mock.patch.dict(os.environ, {"GITHUB_WEBHOOK_SECRET": ""}, clear=False),
+        ):
+            self.assertEqual(watcher.main(), 2)
+
+    def test_main_fails_fast_when_webhook_port_uses_disabled_placeholder_secret(self) -> None:
+        with (
+            mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "watcher.py",
+                    "--repo",
+                    "octocat/example-repo",
+                    "--bot-login",
+                    "my-agent",
+                    "--webhook-port",
+                    "8787",
+                ],
+            ),
+            mock.patch.dict(os.environ, {"GITHUB_WEBHOOK_SECRET": "disabled"}, clear=False),
+        ):
+            self.assertEqual(watcher.main(), 2)
+
+    def test_main_fails_fast_when_bot_login_missing(self) -> None:
+        for bad_login in ("", "   ", "[bot]"):
+            with self.subTest(bot_login=bad_login):
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "watcher.py",
+                        "--repo",
+                        "octocat/example-repo",
+                        "--bot-login",
+                        bad_login,
+                        "--webhook-port",
+                        "0",
+                    ],
+                ):
+                    self.assertEqual(watcher.main(), 2)
+
+    def test_main_fails_fast_when_gh_app_auth_unavailable(self) -> None:
+        with (
+            mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "watcher.py",
+                    "--repo",
+                    "octocat/example-repo",
+                    "--bot-login",
+                    "my-agent",
+                    "--webhook-port",
+                    "0",
+                    "--once",
+                ],
+            ),
+            mock.patch.object(watcher, "has_gh_app_auth", return_value=False),
         ):
             self.assertEqual(watcher.main(), 2)
 
@@ -635,6 +700,26 @@ class WatcherTests(unittest.TestCase):
         self.assertIn("`pr-merge`", prompt)
         self.assertNotIn("`pr-review-responder`", prompt)
 
+    def test_build_agent_prompt_requires_unattended_app_auth(self) -> None:
+        prompt = watcher.build_agent_prompt(
+            "octocat/example-repo",
+            "/tmp/example-repo",
+            [
+                {
+                    "pr": 4,
+                    "title": "Bot PR",
+                    "url": "https://github.com/octocat/example-repo/pull/4",
+                    "headRefName": "feat/bot",
+                    "baseRefName": "main",
+                    "type": "REVIEW_FEEDBACK",
+                }
+            ],
+            bot_login="My-Agent[bot]",
+        )
+        self.assertIn("auth_mode: app-auth-required", prompt)
+        self.assertIn("`my-agent[bot]`", prompt)
+        self.assertIn("gh app-auth exec --repo github.com/octocat/example-repo -- gh", prompt)
+
     def test_is_watched_pr_rejects_cross_repo_forks(self) -> None:
         fork_pr = make_pr(number=30, author="my-agent", is_cross_repo=True)
         self.assertFalse(watcher.is_watched_pr(fork_pr, "my-agent"))
@@ -646,7 +731,61 @@ class WatcherTests(unittest.TestCase):
         bot_pr = make_pr(number=32, author="my-agent[bot]")
         self.assertFalse(watcher.is_watched_pr(other_author_pr, "my-agent"))
         self.assertTrue(watcher.is_watched_pr(bot_pr, "my-agent"))
-        self.assertTrue(watcher.is_watched_pr(other_author_pr, ""))
+
+    def test_is_watched_pr_rejects_empty_bot_login(self) -> None:
+        other_author_pr = make_pr(number=31, author="teammate")
+        self.assertFalse(watcher.is_watched_pr(other_author_pr, ""))
+        self.assertFalse(watcher.is_watched_pr(other_author_pr, "[bot]", pr_filter={31}))
+
+    def test_is_trusted_commenter_rejects_empty_bot_login(self) -> None:
+        owner_comment = {
+            "author": {"login": "octocat"},
+            "authorAssociation": "OWNER",
+        }
+        self.assertFalse(watcher.is_trusted_commenter(owner_comment, ""))
+        self.assertFalse(watcher.is_trusted_commenter(owner_comment, "[bot]"))
+
+    def test_is_trusted_commenter_normalizes_bot_login_suffix(self) -> None:
+        bot_comment = {
+            "author": {"login": "my-agent[bot]"},
+            "authorAssociation": "COLLABORATOR",
+            "authorCanPushToRepository": True,
+        }
+        self.assertFalse(watcher.is_trusted_commenter(bot_comment, "My-Agent[bot]"))
+
+    def test_is_approved_by_collaborator_rejects_empty_bot_login(self) -> None:
+        pr = make_pr(
+            number=33,
+            reviews=[
+                {
+                    "databaseId": 33,
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-26T04:00:00Z",
+                    "author": {"login": "octocat"},
+                    "authorAssociation": "OWNER",
+                    "authorCanPushToRepository": True,
+                    "body": "",
+                }
+            ],
+        )
+        self.assertEqual(watcher.is_approved_by_collaborator(pr, ""), (False, []))
+
+    def test_is_approved_by_collaborator_normalizes_bot_login_suffix(self) -> None:
+        pr = make_pr(
+            number=34,
+            reviews=[
+                {
+                    "databaseId": 34,
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-26T04:00:00Z",
+                    "author": {"login": "my-agent[bot]"},
+                    "authorAssociation": "COLLABORATOR",
+                    "authorCanPushToRepository": True,
+                    "body": "",
+                }
+            ],
+        )
+        self.assertEqual(watcher.is_approved_by_collaborator(pr, "My-Agent[bot]"), (False, []))
 
     def test_is_watched_pr_honors_explicit_pr_filter(self) -> None:
         other_author_pr = make_pr(number=31, author="teammate")
@@ -694,7 +833,6 @@ class WatcherTests(unittest.TestCase):
                     state_path=state_path,
                     bot_login="my-agent",
                     pr_filter=set(),
-                    use_app_auth=False,
                     snapshot_only=False,
                     dry_run=False,
                 )
@@ -743,7 +881,6 @@ class WatcherTests(unittest.TestCase):
                     state_path=state_path,
                     bot_login="my-agent",
                     pr_filter={30, 31},
-                    use_app_auth=False,
                     snapshot_only=False,
                     dry_run=False,
                 )
@@ -761,6 +898,8 @@ class WatcherTests(unittest.TestCase):
                     "watcher.py",
                     "--repo",
                     "octocat/example-repo",
+                    "--bot-login",
+                    "my-agent",
                     "--webhook-port",
                     "0",
                     "--workspace",
@@ -794,7 +933,6 @@ class WatcherTests(unittest.TestCase):
             state_path=state_path,
             bot_login="my-agent",
             pr_filter=set(),
-            use_app_auth=False,
             snapshot_only=False,
             dry_run=False,
         )
@@ -919,7 +1057,7 @@ class WatcherTests(unittest.TestCase):
             return mock.Mock(returncode=0, stdout=stdout, stderr="")
 
         with mock.patch("subprocess.run", side_effect=fake_gh):
-            branch, prs = watcher.fetch_open_prs("octocat", "example-repo", use_app_auth=False)
+            branch, prs = watcher.fetch_open_prs("octocat", "example-repo")
 
         self.assertEqual(branch, "main")
         self.assertEqual([p["number"] for p in prs], [1, 2])
