@@ -697,6 +697,24 @@ class WatcherTests(unittest.TestCase):
             mdispatch.assert_called_once()
             self.assertIn("PR #31", mdispatch.call_args.args[1])
 
+    def test_main_fails_fast_when_workspace_does_not_exist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing = str(Path(tmpdir) / "does-not-exist")
+            with mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "watcher.py",
+                    "--repo",
+                    "octocat/example-repo",
+                    "--webhook-port",
+                    "0",
+                    "--workspace",
+                    missing,
+                ],
+            ):
+                self.assertEqual(watcher.main(), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
