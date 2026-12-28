@@ -115,7 +115,7 @@ class WatcherTests(unittest.TestCase):
             ]
         )
         # Initial run: latest comment in unresolved thread is from bot -> silent
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent")
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, "14"), "my-agent")
         self.assertEqual(events, [])
 
         # Human replies -> REVIEW_FEEDBACK fires once
@@ -128,12 +128,12 @@ class WatcherTests(unittest.TestCase):
                 "body": "Please refactor",
             }
         )
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent")
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, "14"), "my-agent")
         self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
         self.assertEqual(events[0]["details"]["threadComments"][0]["databaseId"], 3)
 
         # Next poll with no changes -> silent
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent")
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, "14"), "my-agent")
         self.assertEqual(events, [])
 
     def test_ready_to_merge_handles_null_review_decision_and_blocks_stacked_child(self) -> None:
@@ -149,7 +149,7 @@ class WatcherTests(unittest.TestCase):
         }
         # PR targeting main -> READY_TO_MERGE even when reviewDecision is null
         pr_main = make_pr(number=14, base="main", review_decision=None, reviews=[approved_review])
-        events = watcher.evaluate_pr("main", pr_main, watcher.get_pr_state(state, 14), "my-agent")
+        events = watcher.evaluate_pr("main", pr_main, watcher.get_pr_state(state, "14"), "my-agent")
         self.assertEqual([e["type"] for e in events], ["READY_TO_MERGE"])
 
         # Stacked child PR targeting parent branch -> MUST NOT emit READY_TO_MERGE
@@ -160,7 +160,7 @@ class WatcherTests(unittest.TestCase):
             review_decision=None,
             reviews=[approved_review],
         )
-        events_child = watcher.evaluate_pr("main", pr_child, watcher.get_pr_state(state, 15), "my-agent")
+        events_child = watcher.evaluate_pr("main", pr_child, watcher.get_pr_state(state, "15"), "my-agent")
         self.assertEqual(events_child, [])
 
     def test_approval_gate_requires_push_access(self) -> None:
@@ -279,7 +279,7 @@ class WatcherTests(unittest.TestCase):
         pr = make_pr(number=26)
         # Seed initial state
         self.assertEqual(
-            watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 26), "my-agent"),
+            watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, "26"), "my-agent"),
             [],
         )
 
@@ -302,7 +302,7 @@ class WatcherTests(unittest.TestCase):
                 },
             ]
         )
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 26), "my-agent")
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, "26"), "my-agent")
         self.assertEqual(events, [])
 
         # OWNER, COLLABORATOR, and MEMBER comments trigger REVIEW_FEEDBACK
@@ -324,7 +324,7 @@ class WatcherTests(unittest.TestCase):
                 },
             ]
         )
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 26), "my-agent")
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, "26"), "my-agent")
         self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
         comment_ids = [c["databaseId"] for c in events[0]["details"]["prComments"]]
         self.assertEqual(comment_ids, [102, 103])
@@ -344,8 +344,8 @@ class WatcherTests(unittest.TestCase):
                 }
             ],
         )
-        e1 = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent")
-        e2 = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent")
+        e1 = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, "14"), "my-agent")
+        e2 = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, "14"), "my-agent")
         self.assertEqual([e["type"] for e in e1], ["CI_FAILED"])
         self.assertEqual(e2, [])
 
@@ -375,7 +375,7 @@ class WatcherTests(unittest.TestCase):
                 }
             ],
         )
-        e_cancel = watcher.evaluate_pr("main", pr_cancelled, watcher.get_pr_state(state, 15), "my-agent")
+        e_cancel = watcher.evaluate_pr("main", pr_cancelled, watcher.get_pr_state(state, "15"), "my-agent")
         self.assertEqual(e_cancel, [])
 
     def test_parse_conversation_id_formats(self) -> None:
@@ -714,6 +714,161 @@ class WatcherTests(unittest.TestCase):
                 ],
             ):
                 self.assertEqual(watcher.main(), 2)
+
+    def _make_failing_pr(self, number: int, head_oid: str, check_name: str) -> dict:
+        return make_pr(
+            number=number,
+            head_oid=head_oid,
+            rollup_state="FAILURE",
+            checks=[
+                {
+                    "__typename": "CheckRun",
+                    "name": check_name,
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": f"https://example.com/{number}",
+                }
+            ],
+        )
+
+    def _run_test_cycle(self, state_path: Path) -> int:
+        return watcher.run_cycle(
+            owner="octocat",
+            repo="example-repo",
+            repo_nwo="octocat/example-repo",
+            workspace="/tmp/example-repo",
+            state_path=state_path,
+            bot_login="my-agent",
+            pr_filter=set(),
+            use_app_auth=False,
+            snapshot_only=False,
+            dry_run=False,
+        )
+
+    def test_run_cycle_isolates_dispatch_failure(self) -> None:
+        pr1 = self._make_failing_pr(1, "sha1", "Lint")
+        pr2 = self._make_failing_pr(2, "sha2", "Test")
+        pr3 = self._make_failing_pr(3, "sha3", "Build")
+
+        def fake_dispatch(pr_state: dict, prompt: str, dry_run: bool = False) -> tuple[str, str | None]:
+            if "PR #2" in prompt:
+                raise RuntimeError("agentapi timeout")
+            cid = "conv-1" if "PR #1" in prompt else "conv-3"
+            pr_state["conversation_id"] = cid
+            return "new-conversation", cid
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            with (
+                mock.patch.object(watcher, "fetch_open_prs", return_value=("main", [pr1, pr2, pr3])),
+                mock.patch.object(watcher, "dispatch_to_agentapi", side_effect=fake_dispatch),
+            ):
+                dispatched = self._run_test_cycle(state_path)
+
+            self.assertEqual(dispatched, 2)
+            saved = watcher.load_state(state_path)
+            self.assertEqual(saved["prs"]["1"]["conversation_id"], "conv-1")
+            self.assertEqual(saved["prs"]["1"]["reported_ci_failure_shas"], ["sha1"])
+            self.assertEqual(saved["prs"]["3"]["conversation_id"], "conv-3")
+            self.assertEqual(saved["prs"]["3"]["reported_ci_failure_shas"], ["sha3"])
+            self.assertEqual(saved["prs"]["2"]["reported_ci_failure_shas"], [])
+
+    def test_run_cycle_retries_failed_pr_on_next_cycle(self) -> None:
+        pr1 = self._make_failing_pr(1, "sha1", "Lint")
+        pr2 = self._make_failing_pr(2, "sha2", "Test")
+
+        def fail_pr2(pr_state: dict, prompt: str, dry_run: bool = False) -> tuple[str, str | None]:
+            if "PR #2" in prompt:
+                raise RuntimeError("agentapi timeout")
+            pr_state["conversation_id"] = "conv-1"
+            return "new-conversation", "conv-1"
+
+        def succeed_dispatch(pr_state: dict, prompt: str, dry_run: bool = False) -> tuple[str, str | None]:
+            pr_state["conversation_id"] = "conv-2"
+            return "new-conversation", "conv-2"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            with (
+                mock.patch.object(watcher, "fetch_open_prs", return_value=("main", [pr1, pr2])),
+                mock.patch.object(watcher, "dispatch_to_agentapi", side_effect=fail_pr2),
+            ):
+                self._run_test_cycle(state_path)
+
+            with (
+                mock.patch.object(watcher, "fetch_open_prs", return_value=("main", [pr1, pr2])),
+                mock.patch.object(watcher, "dispatch_to_agentapi", side_effect=succeed_dispatch),
+            ):
+                dispatched = self._run_test_cycle(state_path)
+
+            self.assertEqual(dispatched, 1)
+            saved = watcher.load_state(state_path)
+            self.assertEqual(saved["prs"]["1"]["conversation_id"], "conv-1")
+            self.assertEqual(saved["prs"]["2"]["conversation_id"], "conv-2")
+            self.assertEqual(saved["prs"]["2"]["reported_ci_failure_shas"], ["sha2"])
+
+    def test_run_cycle_prunes_closed_prs_from_state(self) -> None:
+        pr1 = make_pr(number=1)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            watcher.save_state(state_path, {"prs": {"99": {"initialized": True}}})
+            with mock.patch.object(watcher, "fetch_open_prs", return_value=("main", [pr1])):
+                self._run_test_cycle(state_path)
+
+            saved = watcher.load_state(state_path)
+            self.assertNotIn("99", saved["prs"])
+            self.assertIn("1", saved["prs"])
+
+    def test_load_state_recovers_from_corrupt_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            state_path.write_text("{corrupt json", encoding="utf-8")
+            self.assertEqual(watcher.load_state(state_path), {"prs": {}})
+
+    def test_load_state_recovers_from_invalid_structure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            state_path.write_text('["not", "a", "dict"]', encoding="utf-8")
+            self.assertEqual(watcher.load_state(state_path), {"prs": {}})
+
+    def test_fetch_open_prs_paginates_across_pages(self) -> None:
+        page1 = json.dumps(
+            {
+                "data": {
+                    "repository": {
+                        "defaultBranchRef": {"name": "main"},
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": True, "endCursor": "CUR1"},
+                            "nodes": [{"number": 1}],
+                        },
+                    }
+                }
+            }
+        )
+        page2 = json.dumps(
+            {
+                "data": {
+                    "repository": {
+                        "defaultBranchRef": {"name": "main"},
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": "CUR2"},
+                            "nodes": [{"number": 2}],
+                        },
+                    }
+                }
+            }
+        )
+
+        def fake_gh(cmd: list[str], **_kwargs: object) -> mock.Mock:
+            stdout = page2 if "cursor=CUR1" in cmd else page1
+            return mock.Mock(returncode=0, stdout=stdout, stderr="")
+
+        with mock.patch("subprocess.run", side_effect=fake_gh):
+            branch, prs = watcher.fetch_open_prs("octocat", "example-repo", use_app_auth=False)
+
+        self.assertEqual(branch, "main")
+        self.assertEqual([p["number"] for p in prs], [1, 2])
 
 
 if __name__ == "__main__":
