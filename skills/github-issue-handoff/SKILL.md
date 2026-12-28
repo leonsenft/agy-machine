@@ -13,25 +13,31 @@ Project board, or executing a scoped task that should result in pull requests on
 GitHub.
 
 Follow [../../references/github-vcs.md](../../references/github-vcs.md) for
-`jj`, `gh-app-auth`, syncing, local CI validation, and pushing conventions.
+`jj`, initializing `OWNER`, `REPO`, and `"${GH[@]}"` (using `gh-app-auth` with
+`--repo` when configured, or plain `gh` in bot-less interactive sessions;
+failing closed if `auth_mode: app-auth-required` is set), syncing, local CI
+validation, and pushing conventions.
 
 ## 1. Read the Issue or Project Item
 
+Initialize `OWNER`, `REPO`, and `"${GH[@]}"` per `github-vcs.md`, then read the
+target work item:
+
 - **From a GitHub issue** (`#N` or URL):
   ```bash
-  gh app-auth exec -- gh issue view <number> --json number,title,body,labels,comments,assignees
+  "${GH[@]}" issue view <number> --json number,title,body,labels,comments,assignees
   ```
-- **From a GitHub Project board (Projects v2)**:
-  GitHub Apps cannot access personal/user-owned Projects v2 boards, so run
-  `gh project ...` with **plain `gh`** (user OAuth) while using
-  `gh app-auth exec -- gh ...` for repository issues, comments, and PRs:
+- **From a GitHub Project board (Projects v2, interactive sessions only)**:
+  GitHub Apps cannot access personal/user-owned Projects v2 boards, so in
+  interactive sessions run `gh project ...` with **plain `gh`** (user OAuth)
+  while using `"${GH[@]}" ...` for repository issues, comments, and PRs:
   ```bash
   gh project list --owner <owner>
   gh project item-list <project-number> --owner <owner> --format json
   ```
   Select the requested item (or highest-priority item in the requested status
   column such as `Ready` or `Todo`), then fetch full issue details via
-  `gh app-auth exec -- gh issue view` if it links to an issue.
+  `"${GH[@]}" issue view` if it links to an issue.
 - If acceptance criteria are genuinely ambiguous or conflicting, ask clarifying
   questions before implementing.
 
@@ -61,7 +67,7 @@ Follow [../../references/github-vcs.md](../../references/github-vcs.md) for
 4. Open one PR per commit targeting its immediate parent bookmark (`--base main`
    for the bottom commit, `--base <prev-bookmark>` for each subsequent commit):
    ```bash
-   gh app-auth exec -- gh pr create \
+   "${GH[@]}" pr create \
      --base <parent> \
      --head <bookmark> \
      --title "<title>" \
@@ -82,9 +88,9 @@ Follow [../../references/github-vcs.md](../../references/github-vcs.md) for
 ## 4. Report Back on the Issue / Project
 
 - Post a brief comment on the source issue linking the opened PR(s) via
-  `gh app-auth exec -- gh issue comment <number> --body-file -`.
-- If the task originated from a GitHub Project board and the user's OAuth
-  session has `project` scope, move the item to the appropriate review status
-  (e.g., `In Review`) with plain `gh project item-edit`.
+  `"${GH[@]}" issue comment <number> --body-file -`.
+- If the task originated from a GitHub Project board in an interactive session
+  and the user's OAuth session has `project` scope, move the item to the
+  appropriate review status (e.g., `In Review`) with plain `gh project item-edit`.
 - Share the opened PR URL(s), validation results, and any open questions with
   the user.
