@@ -3,7 +3,7 @@
   "name": "agy-machine",
   "displayName": "Antigravity Machine",
   "version": "0.1.0",
-  "description": "End-to-end GitHub PR lifecycle automation for Antigravity.",
+  "description": "End-to-end GitHub PR lifecycle automation for Antigravity using jj and gh (with a silent gh-app-auth background PR watcher sidecar).",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Pick up a GitHub issue, implement it, and open stacked PRs",
