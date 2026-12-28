@@ -97,7 +97,7 @@ class WatcherTests(unittest.TestCase):
                             },
                             {
                                 "databaseId": 2,
-                                "author": {"login": "my-agent-bot"},
+                                "author": {"login": "my-agent"},
                                 "authorAssociation": "CONTRIBUTOR",
                                 "createdAt": "2026-12-26T02:00:00Z",
                                 "body": "Bot reply",
@@ -108,7 +108,7 @@ class WatcherTests(unittest.TestCase):
             ]
         )
         # Initial run: latest comment in unresolved thread is from bot -> silent
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent-bot")
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent")
         self.assertEqual(events, [])
 
         # Human replies -> REVIEW_FEEDBACK fires once
@@ -121,12 +121,12 @@ class WatcherTests(unittest.TestCase):
                 "body": "Please refactor",
             }
         )
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent-bot")
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent")
         self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
         self.assertEqual(events[0]["details"]["threadComments"][0]["databaseId"], 3)
 
         # Next poll with no changes -> silent
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent-bot")
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent")
         self.assertEqual(events, [])
 
     def test_ready_to_merge_handles_null_review_decision_and_blocks_stacked_child(self) -> None:
@@ -142,7 +142,7 @@ class WatcherTests(unittest.TestCase):
         }
         # PR targeting main -> READY_TO_MERGE even when reviewDecision is null
         pr_main = make_pr(number=14, base="main", review_decision=None, reviews=[approved_review])
-        events = watcher.evaluate_pr("main", pr_main, watcher.get_pr_state(state, 14), "my-agent-bot")
+        events = watcher.evaluate_pr("main", pr_main, watcher.get_pr_state(state, 14), "my-agent")
         self.assertEqual([e["type"] for e in events], ["READY_TO_MERGE"])
 
         # Stacked child PR targeting parent branch -> MUST NOT emit READY_TO_MERGE
@@ -153,7 +153,7 @@ class WatcherTests(unittest.TestCase):
             review_decision=None,
             reviews=[approved_review],
         )
-        events_child = watcher.evaluate_pr("main", pr_child, watcher.get_pr_state(state, 15), "my-agent-bot")
+        events_child = watcher.evaluate_pr("main", pr_child, watcher.get_pr_state(state, 15), "my-agent")
         self.assertEqual(events_child, [])
 
     def test_approval_gate_requires_push_access(self) -> None:
@@ -173,7 +173,7 @@ class WatcherTests(unittest.TestCase):
                 }
             ],
         )
-        approved, approvers = watcher.is_approved_by_collaborator(pr_non_collab, "my-agent-bot")
+        approved, approvers = watcher.is_approved_by_collaborator(pr_non_collab, "my-agent")
         self.assertFalse(approved)
         self.assertEqual(approvers, [])
 
@@ -193,7 +193,7 @@ class WatcherTests(unittest.TestCase):
                 }
             ],
         )
-        approved, approvers = watcher.is_approved_by_collaborator(pr_collab, "my-agent-bot")
+        approved, approvers = watcher.is_approved_by_collaborator(pr_collab, "my-agent")
         self.assertTrue(approved)
         self.assertEqual(approvers, ["octocat"])
 
@@ -206,14 +206,14 @@ class WatcherTests(unittest.TestCase):
                     "databaseId": 22,
                     "state": "APPROVED",
                     "submittedAt": "2026-12-26T04:00:00Z",
-                    "author": {"login": "my-agent-bot[bot]"},
+                    "author": {"login": "my-agent[bot]"},
                     "authorAssociation": "COLLABORATOR",
                     "authorCanPushToRepository": True,
                     "body": "",
                 }
             ],
         )
-        approved, approvers = watcher.is_approved_by_collaborator(pr_bot, "my-agent-bot")
+        approved, approvers = watcher.is_approved_by_collaborator(pr_bot, "my-agent")
         self.assertFalse(approved)
         self.assertEqual(approvers, [])
 
@@ -234,7 +234,7 @@ class WatcherTests(unittest.TestCase):
                 }
             ],
         )
-        approved, approvers = watcher.is_approved_by_collaborator(pr_needs_more, "my-agent-bot")
+        approved, approvers = watcher.is_approved_by_collaborator(pr_needs_more, "my-agent")
         self.assertFalse(approved)
         self.assertEqual(approvers, ["octocat"])
 
@@ -263,7 +263,7 @@ class WatcherTests(unittest.TestCase):
                 },
             ],
         )
-        approved, approvers = watcher.is_approved_by_collaborator(pr_dismissed, "my-agent-bot")
+        approved, approvers = watcher.is_approved_by_collaborator(pr_dismissed, "my-agent")
         self.assertFalse(approved)
         self.assertEqual(approvers, [])
 
@@ -272,7 +272,7 @@ class WatcherTests(unittest.TestCase):
         pr = make_pr(number=26)
         # Seed initial state
         self.assertEqual(
-            watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 26), "my-agent-bot"),
+            watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 26), "my-agent"),
             [],
         )
 
@@ -295,7 +295,7 @@ class WatcherTests(unittest.TestCase):
                 },
             ]
         )
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 26), "my-agent-bot")
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 26), "my-agent")
         self.assertEqual(events, [])
 
         # OWNER, COLLABORATOR, and MEMBER comments trigger REVIEW_FEEDBACK
@@ -317,7 +317,7 @@ class WatcherTests(unittest.TestCase):
                 },
             ]
         )
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 26), "my-agent-bot")
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 26), "my-agent")
         self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
         comment_ids = [c["databaseId"] for c in events[0]["details"]["prComments"]]
         self.assertEqual(comment_ids, [102, 103])
@@ -337,8 +337,8 @@ class WatcherTests(unittest.TestCase):
                 }
             ],
         )
-        e1 = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent-bot")
-        e2 = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent-bot")
+        e1 = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent")
+        e2 = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, 14), "my-agent")
         self.assertEqual([e["type"] for e in e1], ["CI_FAILED"])
         self.assertEqual(e2, [])
 
@@ -368,7 +368,7 @@ class WatcherTests(unittest.TestCase):
                 }
             ],
         )
-        e_cancel = watcher.evaluate_pr("main", pr_cancelled, watcher.get_pr_state(state, 15), "my-agent-bot")
+        e_cancel = watcher.evaluate_pr("main", pr_cancelled, watcher.get_pr_state(state, 15), "my-agent")
         self.assertEqual(e_cancel, [])
 
     def test_parse_conversation_id_formats(self) -> None:
