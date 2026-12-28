@@ -29,7 +29,7 @@ def make_pr(
     is_draft: bool = False,
     is_cross_repo: bool = False,
     author: str = "my-agent",
-    mergeable: str = "MERGEABLE",
+    merge_state_status: str | None = "CLEAN",
     review_decision: str | None = None,
     reviews: list | None = None,
     comments: list | None = None,
@@ -48,8 +48,7 @@ def make_pr(
         "baseRefName": base,
         "headRefName": head,
         "headRefOid": head_oid,
-        "mergeable": mergeable,
-        "mergeStateStatus": "CLEAN",
+        "mergeStateStatus": merge_state_status,
         "reviewDecision": review_decision,
         "updatedAt": "2026-12-26T20:00:00Z",
         "reviews": {"nodes": reviews or []},
@@ -869,6 +868,206 @@ class WatcherTests(unittest.TestCase):
 
         self.assertEqual(branch, "main")
         self.assertEqual([p["number"] for p in prs], [1, 2])
+
+    def test_ready_to_merge_blocked_when_merge_state_behind(self) -> None:
+        state = {"prs": {}}
+        approved_review = {
+            "databaseId": 10,
+            "state": "APPROVED",
+            "submittedAt": "2026-12-26T04:00:00Z",
+            "author": {"login": "octocat"},
+            "authorAssociation": "OWNER",
+            "authorCanPushToRepository": True,
+            "body": "",
+        }
+        pr = make_pr(number=40, reviews=[approved_review], merge_state_status="BEHIND")
+
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, "40"), "my-agent")
+        self.assertEqual(events, [])
+
+    def test_ready_to_merge_blocked_when_merge_state_missing(self) -> None:
+        state = {"prs": {}}
+        approved_review = {
+            "databaseId": 10,
+            "state": "APPROVED",
+            "submittedAt": "2026-12-26T04:00:00Z",
+            "author": {"login": "octocat"},
+            "authorAssociation": "OWNER",
+            "authorCanPushToRepository": True,
+            "body": "",
+        }
+        pr = make_pr(number=40, reviews=[approved_review], merge_state_status=None)
+
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, "40"), "my-agent")
+        self.assertEqual(events, [])
+
+    def test_ready_to_merge_allowed_when_merge_state_clean(self) -> None:
+        state = {"prs": {}}
+        approved_review = {
+            "databaseId": 10,
+            "state": "APPROVED",
+            "submittedAt": "2026-12-26T04:00:00Z",
+            "author": {"login": "octocat"},
+            "authorAssociation": "OWNER",
+            "authorCanPushToRepository": True,
+            "body": "",
+        }
+        pr = make_pr(number=40, reviews=[approved_review], merge_state_status="CLEAN")
+
+        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state(state, "40"), "my-agent")
+        self.assertEqual([e["type"] for e in events], ["READY_TO_MERGE"])
+
+    def test_commented_review_with_body_blocks_ready_to_merge(self) -> None:
+        state = {"prs": {}}
+        approved_review = {
+            "databaseId": 10,
+            "state": "APPROVED",
+            "submittedAt": "2026-12-26T04:00:00Z",
+            "author": {"login": "octocat"},
+            "authorAssociation": "OWNER",
+            "authorCanPushToRepository": True,
+            "body": "",
+        }
+        pr = make_pr(
+            number=41,
+            reviews=[
+                approved_review,
+                {
+                    "databaseId": 11,
+                    "state": "COMMENTED",
+                    "submittedAt": "2026-12-26T05:00:00Z",
+                    "author": {"login": "octocat"},
+                    "authorAssociation": "OWNER",
+                    "authorCanPushToRepository": True,
+                    "body": "Hold on, please rename helper first",
+                },
+            ],
+        )
+        pr_state = watcher.get_pr_state(state, "41")
+        pr_state["initialized"] = True
+        pr_state["seen_review_ids"] = [10]
+
+        events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
+        self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
+
+    def test_ci_failed_waits_while_sibling_check_pending(self) -> None:
+        state = {"prs": {}}
+        pr = make_pr(
+            number=42,
+            head_oid="sha_mixed",
+            rollup_state="FAILURE",
+            checks=[
+                {
+                    "__typename": "CheckRun",
+                    "name": "Lint",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://example.com/lint",
+                },
+                {
+                    "__typename": "CheckRun",
+                    "name": "Test",
+                    "status": "IN_PROGRESS",
+                    "conclusion": None,
+                    "detailsUrl": "https://example.com/test",
+                },
+            ],
+        )
+        pr_state = watcher.get_pr_state(state, "42")
+
+        events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
+        self.assertEqual(events, [])
+
+    def test_ci_failed_reports_all_failed_checks_when_completed(self) -> None:
+        state = {"prs": {}}
+        pr = make_pr(
+            number=42,
+            head_oid="sha_mixed",
+            rollup_state="FAILURE",
+            checks=[
+                {
+                    "__typename": "CheckRun",
+                    "name": "Lint",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://example.com/lint",
+                },
+                {
+                    "__typename": "CheckRun",
+                    "name": "Test",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://example.com/test",
+                },
+            ],
+        )
+        pr_state = watcher.get_pr_state(state, "42")
+
+        events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
+        self.assertEqual([e["type"] for e in events], ["CI_FAILED"])
+        self.assertEqual([c["name"] for c in events[0]["details"]["failedChecks"]], ["Lint", "Test"])
+
+    def test_issue_comment_not_masked_by_seen_review_comment_id(self) -> None:
+        state = {"prs": {}}
+        pr_state = watcher.get_pr_state(state, "43")
+        pr_state["initialized"] = True
+        pr_state["seen_review_comment_ids"] = [100]
+        pr = make_pr(
+            number=43,
+            comments=[
+                {
+                    "databaseId": 100,
+                    "author": {"login": "octocat"},
+                    "authorAssociation": "OWNER",
+                    "createdAt": "2026-12-26T05:00:00Z",
+                    "body": "PR-level comment with colliding ID",
+                }
+            ],
+        )
+
+        events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
+        self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
+        self.assertEqual([c["databaseId"] for c in events[0]["details"]["prComments"]], [100])
+
+    def test_long_thread_preserves_root_comment_id(self) -> None:
+        state = {"prs": {}}
+        pr_state = watcher.get_pr_state(state, "44")
+        pr_state["initialized"] = True
+        pr_state["seen_review_comment_ids"] = [100]
+        pr = make_pr(
+            number=44,
+            threads=[
+                {
+                    "id": "T_LONG",
+                    "isResolved": False,
+                    "path": "watcher.py",
+                    "line": 12,
+                    "rootComments": {"nodes": [{"databaseId": 1}]},
+                    "comments": {
+                        "nodes": [
+                            {
+                                "databaseId": 100,
+                                "author": {"login": "my-agent"},
+                                "authorAssociation": "CONTRIBUTOR",
+                                "createdAt": "2026-12-26T04:00:00Z",
+                                "body": "Earlier reply",
+                            },
+                            {
+                                "databaseId": 101,
+                                "author": {"login": "octocat"},
+                                "authorAssociation": "OWNER",
+                                "createdAt": "2026-12-26T05:01:00Z",
+                                "body": "Follow-up in long thread",
+                            },
+                        ]
+                    },
+                }
+            ],
+        )
+
+        events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
+        self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
+        self.assertEqual(events[0]["details"]["threadComments"][0]["rootCommentId"], 1)
 
 
 if __name__ == "__main__":
