@@ -66,7 +66,7 @@ Because the bundled sidecar declares setup arguments and scoped `agent_permissio
 3. Fill in the **Set Up** dialog for **GitHub PR Watcher**:
    - `WORKSPACE`: Select your local repository checkout folder.
    - `REPO`: Target repository in `owner/repo` format.
-   - `BOT_LOGIN`: Your GitHub App bot login (e.g., `my-agent-bot` — `[bot]` suffix is normalized automatically; leave blank if not using a bot account).
+   - `BOT_LOGIN`: Your GitHub App bot login (e.g., `my-agent` — `[bot]` suffix is normalized automatically; leave blank if not using a bot account).
    - `WEBHOOK_PORT`: Local HTTP port for signed GitHub webhooks (default `8787`; set `0` to disable webhook listener and use polling only).
    - `GITHUB_WEBHOOK_SECRET`: Shared HMAC secret (e.g. `openssl rand -hex 32`) matching your GitHub App Webhook secret.
    - `POLL_INTERVAL_SECS`: Safety-net GraphQL poll interval in seconds (default `300`).
@@ -107,7 +107,7 @@ Run a safe read-only dry run against a real repository without calling `agentapi
 ```bash
 python3 sidecars/github-pr-watcher/watcher.py \
   --repo owner/repo \
-  --bot-login my-agent-bot \
+  --bot-login my-agent \
   --state-file /tmp/pr-watcher-test.json \
   --once --dry-run
 ```
