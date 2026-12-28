@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -418,6 +420,12 @@ class WatcherTests(unittest.TestCase):
         self.assertFalse(watcher.verify_github_signature(secret, payload, "sha256=deadbeef"))
         self.assertFalse(watcher.verify_github_signature(secret, payload, None))
 
+    def test_verify_github_signature_fails_closed_on_empty_secret(self) -> None:
+        payload = b'{"action":"submitted"}'
+        sig = "sha256=" + hmac.new(b"super-secret", payload, hashlib.sha256).hexdigest()
+        self.assertFalse(watcher.verify_github_signature("", payload, sig))
+        self.assertFalse(watcher.verify_github_signature("", payload, None))
+
     def test_webhook_http_server_health_ping_and_wake(self) -> None:
         secret = "test-webhook-secret"
         wake = threading.Event()
@@ -470,6 +478,78 @@ class WatcherTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def _start_test_webhook_server(
+        self,
+        *,
+        secret: str = "test-webhook-secret",
+        max_body_bytes: int = watcher.MAX_WEBHOOK_BODY_BYTES,
+    ) -> tuple[int, threading.Event]:
+        wake = threading.Event()
+        server = watcher.start_webhook_server(
+            0,
+            secret,
+            wake,
+            max_body_bytes=max_body_bytes,
+        )
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1], wake
+
+    def test_start_webhook_server_requires_secret(self) -> None:
+        with self.assertRaises(ValueError):
+            watcher.start_webhook_server(0, "", threading.Event())
+
+    def test_webhook_rejects_oversized_payload(self) -> None:
+        port, wake = self._start_test_webhook_server(max_body_bytes=32)
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/",
+            data=b"x" * 64,
+            headers={"X-GitHub-Event": "pull_request_review"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req)
+        self.assertEqual(ctx.exception.code, 413)
+        self.assertFalse(wake.is_set())
+
+    def test_webhook_rejects_missing_content_length(self) -> None:
+        port, wake = self._start_test_webhook_server()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.putrequest("POST", "/")
+        conn.endheaders()
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 411)
+        resp.read()
+        self.assertFalse(wake.is_set())
+
+    def test_webhook_rejects_invalid_content_length(self) -> None:
+        port, wake = self._start_test_webhook_server()
+        for raw_length in ("not-a-number", "-1"):
+            with self.subTest(content_length=raw_length):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.putrequest("POST", "/")
+                    conn.putheader("Content-Length", raw_length)
+                    conn.endheaders()
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 400)
+                    resp.read()
+                finally:
+                    conn.close()
+        self.assertFalse(wake.is_set())
+
+    def test_main_fails_fast_when_webhook_port_set_without_secret(self) -> None:
+        with (
+            mock.patch.object(
+                sys,
+                "argv",
+                ["watcher.py", "--repo", "octocat/example-repo", "--webhook-port", "8787"],
+            ),
+            mock.patch.dict(os.environ, {"GITHUB_WEBHOOK_SECRET": ""}, clear=False),
+        ):
+            self.assertEqual(watcher.main(), 2)
 
     def test_prompt_and_sidecar_json_are_repo_agnostic(self) -> None:
         manifest_path = Path(__file__).resolve().parent / "sidecar.json"
