@@ -1,17 +1,34 @@
 # Shared GitHub & VCS Conventions
 
-Shared setup and workflow conventions for all skills in this plugin.
+Shared setup, authentication, and shell-safety conventions for all skills in
+this plugin (compatible with both POSIX `bash`/`zsh` and Windows `PowerShell`).
 
-## 1. VCS (`jj`) & Repository Rules
+## 1. Preflight & VCS Rules (`jj`)
 
-Follow the repository's `AGENTS.md` / contributing rules. Use Jujutsu (`jj`)
-exclusively and never run raw `git` commands.
+1. Verify prerequisites before running workflow commands:
+   ```text
+   jj --version
+   gh --version
+   ```
+   Confirm the target repository checkout is initialized with Jujutsu (`.jj/`
+   directory present).
+2. **Stop & do not work around missing dependencies**:
+   - Follow the repository's `AGENTS.md` / contributing rules. Use Jujutsu
+     (`jj`) exclusively and **never** fall back to raw `git` commands if `jj` or
+     `.jj/` is missing, and never download unverified binaries.
+   - If `jj` or `gh` is missing, stop immediately and instruct the user to
+     install them (`winget install jj-vcs.jj GitHub.cli` on Windows;
+     `brew install jj gh` on macOS) and initialize Jujutsu (`jj git init --colocate`)
+     in the checkout.
 
 ## 2. GitHub Authentication (`gh-app-auth` vs. Plain `gh`)
 
-Resolve the target repository's `OWNER` and `REPO` first (from the prompt, PR/issue
-URL, or `jj git remote list`), then configure the `GH` command prefix according
-to how the skill was invoked:
+Because each agent command runs in a fresh shell session (across both POSIX
+shells and Windows PowerShell), invoke `gh` directly via the stateless
+`<gh-cmd>` prefix below rather than storing shell arrays across commands.
+
+Resolve `<owner>/<repo>` first (from the sidecar prompt, PR/issue URL, or
+`jj git remote list`), then determine `<gh-cmd>`:
 
 ### Unattended / Sidecar Mode (`auth_mode: app-auth-required`)
 
@@ -19,17 +36,15 @@ When dispatched by `github-pr-watcher` (or any prompt specifying
 `auth_mode: app-auth-required`), **fail closed**—never fall back to plain `gh`
 or personal OAuth:
 
-```bash
-OWNER="<owner>"
-REPO="<repo>"
-
-gh app-auth test --repo "github.com/${OWNER}/${REPO}"
-GH=(gh app-auth exec --repo "github.com/${OWNER}/${REPO}" -- gh)
+```text
+gh app-auth test --repo github.com/<owner>/<repo>
 ```
 
-- If `gh-app-auth` is not installed or `gh app-auth test` fails, **abort
-  immediately** without posting comments, pushing commits, or merging PRs, and
-  report the authentication failure.
+- **Required `<gh-cmd>`**:
+  `gh app-auth exec --repo github.com/<owner>/<repo> -- gh`
+- If `gh-app-auth` is not installed or `gh app-auth test` exits non-zero,
+  **abort immediately** without posting comments, pushing commits, or merging
+  PRs, and report the authentication failure.
 - Ensure `gh app-auth gitconfig --sync` is configured before running
   `jj git push`; if a push fails due to authentication, abort rather than
   falling back to personal credentials.
@@ -38,47 +53,56 @@ GH=(gh app-auth exec --repo "github.com/${OWNER}/${REPO}" -- gh)
 
 ### Interactive / Ad-Hoc Mode (Default)
 
-When invoked directly by a user in an interactive prompt, use the configured
-GitHub App bot when available and fall back cleanly to plain `gh` when not
-configured (or when the user explicitly asks to act as their personal account):
+When invoked directly by a user in an interactive prompt:
 
-```bash
-OWNER="<owner>"
-REPO="<repo>"
-
-if gh app-auth test --repo "github.com/${OWNER}/${REPO}" >/dev/null 2>&1; then
-  GH=(gh app-auth exec --repo "github.com/${OWNER}/${REPO}" -- gh)
-else
-  GH=(gh)
-fi
-```
+1. Test `gh app-auth test --repo github.com/<owner>/<repo>`.
+2. If it exits `0` (and the user has not asked to act as their personal
+   account), set `<gh-cmd>` to
+   `gh app-auth exec --repo github.com/<owner>/<repo> -- gh`.
+3. Otherwise, set `<gh-cmd>` to plain `gh`.
 
 ### Shared `gh` Rules
 
-- Run every repository `gh` command (issues, PRs, reviews, comments, merges,
-  REST/GraphQL API calls) via `"${GH[@]}" ...`.
 - **VCS fetch/push**: `jj git fetch` and `jj git push` authenticate as the bot
   automatically when `gh app-auth gitconfig --sync` is configured (or with the
-  user's git credentials in bot-less interactive sessions).
+  user's credentials in bot-less interactive sessions).
 - **Do not use `gh auth status` to verify bot auth**: It queries `/user`, which
   returns HTTP 403 for GitHub App installation tokens.
+- **Use `{owner}` / `{repo}` placeholders in `gh api`**: When running inside the
+  target checkout, `gh api` expands `{owner}` and `{repo}` natively in REST
+  endpoint paths and `-F` fields without shell command substitution (`$(...)`).
 
-## 3. Syncing Remote Refs
+## 3. Shell & Argument Safety (Bash + PowerShell)
 
-```bash
+- **Never interpolate untrusted text inside double quotes (`"..."`)**: Commit
+  subjects, PR titles, branch names, and review comments routinely contain
+  backticks (`` `foo` ``) or `$VAR` / `$(...)`, which execute commands in bash
+  and expand expressions in PowerShell.
+- **Quote refs and separate options**: Single-quote branch/bookmark names and
+  pass `--` where supported (e.g., `jj new -- '<bookmark>'`,
+  `jj bookmark set -- '<bookmark>' -r @`).
+- **Multi-line & untrusted bodies**: Write PR descriptions, comments, and commit
+  messages containing special characters to a temporary UTF-8 file and pass
+  `--body-file <temp-file>` (`-F body=@<temp-file>` for `gh api`, or redirect
+  into `jj describe --stdin`), then delete the temporary file (or use
+  single-quoted literal stdin where supported by the active shell).
+
+## 4. Syncing Remote Refs
+
+```text
 jj git fetch --branch '*'
 ```
 
 *(Using `--branch '*'` ensures single-branch clones also fetch PR bookmarks.)*
 
-## 4. Local CI Validation
+## 5. Local CI Validation
 
 Inspect `.github/workflows/` and run the repository's full formatting, linting,
 and test suite locally before pushing (including the tip(s) of any rebased
 stack). Never skip failing checks or silence warnings without explicit approval.
 
-## 5. Pushing Bookmarks
+## 6. Pushing Bookmarks
 
-```bash
-jj git push --bookmark <bookmark-1> [--bookmark <bookmark-2> ...]
+```text
+jj git push --bookmark '<bookmark-1>' [--bookmark '<bookmark-2>' ...]
 ```
