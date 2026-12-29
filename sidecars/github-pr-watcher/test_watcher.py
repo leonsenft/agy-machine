@@ -3,18 +3,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import http.client
 import json
 import os
 import re
+import socket
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -781,7 +784,13 @@ class WatcherTests(unittest.TestCase):
         self.assertFalse(
             watcher.verify_github_signature("super-secret", payload, "sha256=deadbeef")
         )
-        self.assertFalse(watcher.verify_github_signature("super-secret", payload, None))
+        self.assertFalse(watcher.verify_github_signature("super-secret", payload, ""))
+
+    def test_verify_github_signature_rejects_non_ascii_header(self) -> None:
+        payload = b'{"action":"submitted"}'
+        self.assertFalse(
+            watcher.verify_github_signature("super-secret", payload, "sha256=\xff")
+        )
 
     def test_verify_github_signature_fails_closed_on_empty_secret(self) -> None:
         payload = b'{"action":"submitted"}'
@@ -791,7 +800,7 @@ class WatcherTests(unittest.TestCase):
     def test_webhook_server_health_endpoint_returns_ok(self) -> None:
         port, _ = self._start_test_webhook_server()
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/health") as resp:
-            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.status, HTTPStatus.OK)
             self.assertEqual(json.loads(resp.read()), {"status": "ok"})
 
     def test_webhook_server_rejects_bad_signature(self) -> None:
@@ -804,7 +813,7 @@ class WatcherTests(unittest.TestCase):
         )
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(req)
-        self.assertEqual(ctx.exception.code, 401)
+        self.assertEqual(ctx.exception.code, HTTPStatus.UNAUTHORIZED)
         self.assertFalse(wake.is_set())
 
     def test_webhook_server_handles_signed_ping_without_waking(self) -> None:
@@ -821,7 +830,7 @@ class WatcherTests(unittest.TestCase):
             method="POST",
         )
         with urllib.request.urlopen(req) as resp:
-            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.status, HTTPStatus.OK)
             self.assertEqual(json.loads(resp.read()), {"ok": True, "event": "ping"})
         self.assertFalse(wake.is_set())
 
@@ -835,34 +844,109 @@ class WatcherTests(unittest.TestCase):
         )
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(req)
-        self.assertEqual(ctx.exception.code, 413)
+        self.assertEqual(ctx.exception.code, HTTPStatus.CONTENT_TOO_LARGE)
         self.assertFalse(wake.is_set())
 
     def test_webhook_rejects_missing_content_length(self) -> None:
         port, wake = self._start_test_webhook_server()
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        self.addCleanup(conn.close)
-        conn.putrequest("POST", "/")
-        conn.endheaders()
-        resp = conn.getresponse()
-        self.assertEqual(resp.status, 411)
-        resp.read()
+        with contextlib.closing(
+            http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        ) as conn:
+            conn.putrequest("POST", "/")
+            conn.endheaders()
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, HTTPStatus.LENGTH_REQUIRED)
+            resp.read()
         self.assertFalse(wake.is_set())
 
     def test_webhook_rejects_invalid_content_length(self) -> None:
         port, wake = self._start_test_webhook_server()
-        for raw_length in ("not-a-number", "-1"):
-            with self.subTest(content_length=raw_length):
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                try:
-                    conn.putrequest("POST", "/")
-                    conn.putheader("Content-Length", raw_length)
-                    conn.endheaders()
-                    resp = conn.getresponse()
-                    self.assertEqual(resp.status, 400)
-                    resp.read()
-                finally:
-                    conn.close()
+        for raw_length in ("not-a-number", "-1", "+5", "1_0"):
+            with (
+                self.subTest(content_length=raw_length),
+                contextlib.closing(
+                    http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                ) as conn,
+            ):
+                conn.putrequest("POST", "/")
+                conn.putheader("Content-Length", raw_length)
+                conn.endheaders()
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, HTTPStatus.BAD_REQUEST)
+                resp.read()
+        self.assertFalse(wake.is_set())
+
+    def test_webhook_rejects_chunked_transfer_encoding(self) -> None:
+        port, wake = self._start_test_webhook_server()
+        with contextlib.closing(
+            http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        ) as conn:
+            conn.putrequest("POST", "/")
+            conn.putheader("Transfer-Encoding", "chunked")
+            conn.putheader("Content-Length", "2")
+            conn.endheaders()
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, HTTPStatus.BAD_REQUEST)
+            resp.read()
+        self.assertFalse(wake.is_set())
+
+    def test_webhook_rejects_duplicate_content_length(self) -> None:
+        port, wake = self._start_test_webhook_server()
+        with contextlib.closing(
+            http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        ) as conn:
+            conn.putrequest("POST", "/")
+            conn.putheader("Content-Length", "2")
+            conn.putheader("Content-Length", "2")
+            conn.endheaders()
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, HTTPStatus.BAD_REQUEST)
+            resp.read()
+        self.assertFalse(wake.is_set())
+
+    def test_webhook_rejects_missing_signature_before_reading_body(self) -> None:
+        port, wake = self._start_test_webhook_server()
+        with contextlib.closing(
+            http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        ) as conn:
+            conn.putrequest("POST", "/")
+            conn.putheader("Content-Length", "1024")
+            conn.endheaders()
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, HTTPStatus.UNAUTHORIZED)
+            resp.read()
+        self.assertFalse(wake.is_set())
+
+    def test_webhook_rejects_incomplete_request_body(self) -> None:
+        port, wake = self._start_test_webhook_server()
+        with contextlib.closing(
+            http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        ) as conn:
+            conn.putrequest("POST", "/")
+            conn.putheader("Content-Length", "64")
+            conn.putheader("X-Hub-Signature-256", "sha256=" + ("0" * 64))
+            conn.endheaders()
+            conn.send(b"truncated")
+            assert conn.sock is not None
+            conn.sock.shutdown(socket.SHUT_WR)
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, HTTPStatus.BAD_REQUEST)
+            self.assertEqual(resp.read(), b"incomplete request body\n")
+        self.assertFalse(wake.is_set())
+
+    def test_webhook_handles_premature_client_disconnect_without_crashing(self) -> None:
+        port, wake = self._start_test_webhook_server()
+        with contextlib.closing(
+            http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        ) as conn:
+            conn.putrequest("POST", "/")
+            conn.putheader("Content-Length", "256")
+            conn.putheader("X-Hub-Signature-256", "sha256=" + ("0" * 64))
+            conn.endheaders()
+            conn.send(b"truncated")
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health") as resp:
+            self.assertEqual(resp.status, HTTPStatus.OK)
         self.assertFalse(wake.is_set())
 
     def test_main_fails_fast_when_webhook_port_set_without_secret(self) -> None:
@@ -1687,7 +1771,7 @@ class WatcherTests(unittest.TestCase):
             method="POST",
         )
         with urllib.request.urlopen(req) as resp:
-            self.assertEqual(resp.status, 202)
+            self.assertEqual(resp.status, HTTPStatus.ACCEPTED)
         self.assertFalse(wake.is_set())
 
     def test_webhook_server_wakes_on_matching_repo_request(self) -> None:
@@ -1709,7 +1793,7 @@ class WatcherTests(unittest.TestCase):
             method="POST",
         )
         with urllib.request.urlopen(req) as resp:
-            self.assertEqual(resp.status, 202)
+            self.assertEqual(resp.status, HTTPStatus.ACCEPTED)
         self.assertTrue(wake.is_set())
 
     def test_normalize_login_strips_bot_suffix(self) -> None:

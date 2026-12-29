@@ -49,6 +49,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Sequence
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -883,18 +884,15 @@ def dispatch_to_agentapi(
     return "new-conversation", new_conv_id
 
 
-def verify_github_signature(
-    secret: str, payload: bytes, sig_header: str | None
-) -> bool:
-    if not secret:
-        return False
-    if not sig_header or not sig_header.startswith("sha256="):
+def verify_github_signature(secret: str, payload: bytes, sig_header: str) -> bool:
+    sig = sig_header.strip()
+    if not secret or not sig.isascii():
         return False
     expected = (
         "sha256="
         + hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
     )
-    return hmac.compare_digest(expected, sig_header.strip())
+    return hmac.compare_digest(expected, sig)
 
 
 WEBHOOK_DEBOUNCE_SECS = 1.5
@@ -920,6 +918,12 @@ def should_wake_for_webhook(
     )
 
 
+class _WebhookError(Exception):
+    def __init__(self, status: HTTPStatus, message: str) -> None:
+        self.status = status
+        self.message = message
+
+
 def start_webhook_server(
     port: int,
     secret: str,
@@ -932,52 +936,91 @@ def start_webhook_server(
         timeout = WEBHOOK_SOCKET_TIMEOUT_SECS
 
         def _respond(
-            self, status: int, body: bytes, content_type: str = "text/plain"
+            self,
+            status: HTTPStatus,
+            body: bytes,
+            content_type: str = "text/plain; charset=utf-8",
+            *,
+            close: bool = False,
         ) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.end_headers()
-            self.wfile.write(body)
-
-        def do_GET(self) -> None:  # noqa: N802
-            if self.path.rstrip("/") == "/health":
-                self._respond(200, b'{"status":"ok"}\n', "application/json")
-                return
-            self._respond(404, b"not found\n")
-
-        def do_POST(self) -> None:  # noqa: N802
-            raw_length = self.headers.get("Content-Length")
-            if raw_length is None:
-                self._respond(411, b"missing content-length\n")
-                return
             try:
-                length = int(raw_length)
-                if length < 0:
-                    raise ValueError
-            except ValueError:
-                self._respond(400, b"invalid content-length\n")
-                return
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                if close:
+                    self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                self.close_connection = True
+
+        def _parse_content_length(self) -> int:
+            if self.headers.get("Transfer-Encoding") is not None:
+                raise _WebhookError(
+                    HTTPStatus.BAD_REQUEST, "chunked transfer-encoding not supported"
+                )
+            raw_lengths = self.headers.get_all("Content-Length")
+            if not raw_lengths:
+                raise _WebhookError(
+                    HTTPStatus.LENGTH_REQUIRED, "missing content-length"
+                )
+            if len(raw_lengths) > 1:
+                raise _WebhookError(
+                    HTTPStatus.BAD_REQUEST, "multiple content-length headers"
+                )
+            raw_length = raw_lengths[0].strip()
+            if not raw_length.isascii() or not raw_length.isdigit():
+                raise _WebhookError(HTTPStatus.BAD_REQUEST, "invalid content-length")
+            length = int(raw_length)
             if length > max_body_bytes:
-                self._respond(413, b"payload too large\n")
+                raise _WebhookError(HTTPStatus.CONTENT_TOO_LARGE, "payload too large")
+            return length
+
+        def _read_verified_body(self) -> bytes:
+            length = self._parse_content_length()
+            sig = (self.headers.get("X-Hub-Signature-256") or "").strip()
+            if not sig:
+                raise _WebhookError(HTTPStatus.UNAUTHORIZED, "invalid signature")
+            body = self.rfile.read(length)
+            if len(body) != length:
+                raise _WebhookError(HTTPStatus.BAD_REQUEST, "incomplete request body")
+            if not verify_github_signature(secret, body, sig):
+                raise _WebhookError(HTTPStatus.UNAUTHORIZED, "invalid signature")
+            return body
+
+        def do_GET(self) -> None:
+            if self.path.rstrip("/") == "/health":
+                self._respond(HTTPStatus.OK, b'{"status":"ok"}\n', "application/json")
+                return
+            self._respond(HTTPStatus.NOT_FOUND, b"not found\n", close=True)
+
+        def do_POST(self) -> None:
+            try:
+                body = self._read_verified_body()
+            except _WebhookError as err:
+                self._respond(err.status, f"{err.message}\n".encode(), close=True)
+                return
+            except OSError:
+                self.close_connection = True
                 return
 
-            body = self.rfile.read(length)
-            if not verify_github_signature(
-                secret, body, self.headers.get("X-Hub-Signature-256")
-            ):
-                self._respond(401, b"invalid signature\n")
-                return
             gh_event = self.headers.get("X-GitHub-Event", "").strip().lower()
             if gh_event == "ping":
                 log("GitHub webhook ping received and verified.")
-                self._respond(200, b'{"ok":true,"event":"ping"}\n', "application/json")
+                self._respond(
+                    HTTPStatus.OK, b'{"ok":true,"event":"ping"}\n', "application/json"
+                )
                 return
             if should_wake_for_webhook(gh_event, body, target_repo=target_repo):
                 log(f"Webhook received ({gh_event}); waking sync loop immediately")
                 wake_event.set()
-            self._respond(202, b'{"ok":true,"status":"accepted"}\n', "application/json")
+            self._respond(
+                HTTPStatus.ACCEPTED,
+                b'{"ok":true,"status":"accepted"}\n',
+                "application/json",
+            )
 
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: Any) -> None:
             return
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
