@@ -412,6 +412,40 @@ class WatcherTests(unittest.TestCase):
             self.assertEqual(cid, uuid2)
             self.assertEqual(pr_state["conversation_id"], uuid2)
 
+    def _make_strict_agentapi_stub(self, created_id: str):
+        def fake_run(cmd: list[str], **_kwargs: object) -> mock.Mock:
+            subcmd = cmd[1]
+            if subcmd == "send-message":
+                if "--as-user" not in cmd or "--" not in cmd:
+                    return mock.Mock(returncode=2, stdout="", stderr="missing --as-user or --")
+                term = cmd.index("--")
+                if cmd[term + 1 :] != ["11111111-1111-1111-1111-111111111111", "--leading-dash"]:
+                    return mock.Mock(returncode=2, stdout="", stderr="unexpected positional args")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            if subcmd == "new-conversation":
+                if "--" not in cmd or cmd[cmd.index("--") + 1 :] != ["--leading-dash"]:
+                    return mock.Mock(returncode=2, stdout="", stderr="missing -- terminator")
+                return mock.Mock(returncode=0, stdout=f"{created_id}\n", stderr="")
+            return mock.Mock(returncode=2, stdout="", stderr="unknown subcommand")
+
+        return fake_run
+
+    def test_dispatch_terminates_options_before_new_conversation_prompt(self) -> None:
+        uuid1 = "11111111-1111-1111-1111-111111111111"
+        pr_state: dict[str, str | None] = {"conversation_id": None}
+        with mock.patch("subprocess.run", side_effect=self._make_strict_agentapi_stub(uuid1)):
+            action, cid = watcher.dispatch_to_agentapi(pr_state, "--leading-dash")
+        self.assertEqual(action, "new-conversation")
+        self.assertEqual(cid, uuid1)
+
+    def test_dispatch_sends_followup_as_user_turn(self) -> None:
+        uuid1 = "11111111-1111-1111-1111-111111111111"
+        pr_state: dict[str, str | None] = {"conversation_id": uuid1}
+        with mock.patch("subprocess.run", side_effect=self._make_strict_agentapi_stub("unused")):
+            action, cid = watcher.dispatch_to_agentapi(pr_state, "--leading-dash")
+        self.assertEqual(action, "send-message")
+        self.assertEqual(cid, uuid1)
+
     def test_webhook_hmac_verification(self) -> None:
         payload = b'{"action":"submitted"}'
         secret = "super-secret"
