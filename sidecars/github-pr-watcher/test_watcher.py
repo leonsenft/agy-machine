@@ -19,90 +19,124 @@ from typing import Any
 from unittest.mock import patch
 
 import watcher
+from github_schema import (
+    OPEN_PRS_QUERY,
+    CheckRun,
+    Comment,
+    Commit,
+    Connection,
+    PageInfo,
+    PullRequest,
+    Review,
+    StatusCheckRollup,
+    StatusContext,
+)
+from state import PrState, StateFile
 
 
 def make_pr(
     number: int = 14,
-    base: str = "main",
-    head: str = "feat/part-1",
-    head_oid: str = "abc123",
-    commit_oid: str | None = None,
-    is_draft: bool = False,
-    is_cross_repo: bool = False,
-    author: str = "my-agent",
-    merge_state_status: str | None = "CLEAN",
-    review_decision: str | None = None,
-    opinionated_reviews: list[dict[str, Any]] | None = None,
-    reviews: list[dict[str, Any]] | None = None,
-    comments: list[dict[str, Any]] | None = None,
-    threads: list[dict[str, Any]] | None = None,
-    checks: list[dict[str, Any]] | None = None,
+    *,
+    checks: list[Any] | None = None,
     checks_has_next_page: bool = False,
-    rollup_state: str = "SUCCESS",
-) -> dict[str, Any]:
-    pr: dict[str, Any] = {
+    rollup_state: str | None = "SUCCESS",
+    commit_oid: str | None = None,
+    **overrides: Any,
+) -> PullRequest:
+    head_oid = overrides.get("head_ref_oid", "abc123")
+    rollup = (
+        None
+        if rollup_state is None
+        else StatusCheckRollup(
+            state=rollup_state,
+            contexts=Connection(
+                page_info=PageInfo(has_next_page=checks_has_next_page),
+                nodes=checks
+                if checks is not None
+                else [
+                    CheckRun(
+                        name="CI",
+                        status="COMPLETED",
+                        conclusion="SUCCESS",
+                        details_url="https://example.com/ci",
+                    )
+                ],
+            ),
+        )
+    )
+    defaults: dict[str, Any] = {
         "number": number,
         "title": "Test PR",
         "url": f"https://github.com/octocat/example-repo/pull/{number}",
-        "isDraft": is_draft,
-        "isCrossRepository": is_cross_repo,
-        "author": {"login": author} if author else None,
-        "baseRefName": base,
-        "headRefName": head,
-        "headRefOid": head_oid,
-        "mergeStateStatus": merge_state_status,
-        "reviewDecision": review_decision,
-        "reviews": {"nodes": reviews or []},
-        "comments": {"nodes": comments or []},
-        "reviewThreads": {"nodes": threads or []},
-        "commits": {
-            "nodes": [
-                {
-                    "commit": {
-                        "oid": head_oid if commit_oid is None else commit_oid,
-                        "statusCheckRollup": {
-                            "state": rollup_state,
-                            "contexts": {
-                                "pageInfo": {"hasNextPage": checks_has_next_page},
-                                "nodes": checks
-                                if checks is not None
-                                else [
-                                    {
-                                        "__typename": "CheckRun",
-                                        "name": "CI",
-                                        "status": "COMPLETED",
-                                        "conclusion": "SUCCESS",
-                                        "detailsUrl": "https://example.com/ci",
-                                    }
-                                ],
-                            },
-                        },
-                    }
-                }
-            ]
-        },
+        "author": "my-agent",
+        "base_ref_name": "main",
+        "head_ref_name": "feat/part-1",
+        "head_ref_oid": head_oid,
+        "merge_state_status": "CLEAN",
+        "commits": [
+            Commit(
+                oid=head_oid if commit_oid is None else commit_oid,
+                status_check_rollup=rollup,
+            )
+        ],
     }
-    if opinionated_reviews is not None:
-        pr["latestOpinionatedReviews"] = {"nodes": opinionated_reviews}
-    return pr
+    return PullRequest.model_validate(defaults | overrides)
 
 
-def make_approved_review(
-    database_id: int = 10,
-    login: str = "octocat",
-    can_push: bool = True,
-    association: str = "OWNER",
-    body: str = "",
-) -> dict[str, Any]:
-    return {
-        "databaseId": database_id,
+def make_approved_review(**overrides: Any) -> Review:
+    defaults: dict[str, Any] = {
+        "database_id": 10,
         "state": "APPROVED",
-        "submittedAt": "2026-12-26T04:00:00Z",
-        "author": {"login": login},
-        "authorAssociation": association,
-        "authorCanPushToRepository": can_push,
-        "body": body,
+        "submitted_at": "2026-12-26T04:00:00Z",
+        "author": "octocat",
+        "author_association": "OWNER",
+        "author_can_push_to_repository": True,
     }
+    return Review.model_validate(defaults | overrides)
+
+
+def make_failing_pr(
+    number: int,
+    head_oid: str,
+    check_name: str,
+    **overrides: Any,
+) -> PullRequest:
+    return make_pr(
+        number=number,
+        head_ref_oid=head_oid,
+        rollup_state="FAILURE",
+        checks=[
+            CheckRun(
+                name=check_name,
+                status="COMPLETED",
+                conclusion="FAILURE",
+                details_url=f"https://example.com/{number}",
+            )
+        ],
+        **overrides,
+    )
+
+
+def sign_payload(secret: str, payload: bytes) -> str:
+    digest = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+def run_test_cycle(
+    state_path: Path,
+    *,
+    pr_filter: set[int] | None = None,
+) -> int:
+    return watcher.run_cycle(
+        owner="octocat",
+        repo="example-repo",
+        repo_nwo="octocat/example-repo",
+        workspace="/tmp/example-repo",
+        state_path=state_path,
+        bot_login="my-agent",
+        pr_filter=pr_filter or set(),
+        snapshot_only=False,
+    )
 
 
 class FakeAgentApi:
@@ -147,12 +181,16 @@ class FakeGitHubApi:
 
     def set_prs(
         self,
-        prs: list[dict[str, Any]],
+        prs: list[PullRequest | dict[str, Any]],
         *,
         page_size: int | None = None,
     ) -> None:
-        size = max(page_size or max(len(prs), 1), 1)
-        chunks = [prs[i : i + size] for i in range(0, len(prs), size)] or [[]]
+        raw_prs = [
+            pr.model_dump(by_alias=True) if isinstance(pr, PullRequest) else pr
+            for pr in prs
+        ]
+        size = max(page_size or max(len(raw_prs), 1), 1)
+        chunks = [raw_prs[i : i + size] for i in range(0, len(raw_prs), size)] or [[]]
         self._pages = {}
         for idx, nodes in enumerate(chunks):
             cursor_in = None if idx == 0 else f"CUR{idx}"
@@ -208,56 +246,9 @@ class WatcherTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server.server_address[1], wake
 
-    def _sign_payload(self, secret: str, payload: bytes) -> str:
-        digest = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
-        return f"sha256={digest}"
-
-    def _make_failing_pr(
-        self,
-        number: int,
-        head_oid: str,
-        check_name: str,
-        *,
-        author: str = "my-agent",
-        is_cross_repo: bool = False,
-    ) -> dict[str, Any]:
-        return make_pr(
-            number=number,
-            author=author,
-            is_cross_repo=is_cross_repo,
-            head_oid=head_oid,
-            rollup_state="FAILURE",
-            checks=[
-                {
-                    "__typename": "CheckRun",
-                    "name": check_name,
-                    "status": "COMPLETED",
-                    "conclusion": "FAILURE",
-                    "detailsUrl": f"https://example.com/{number}",
-                }
-            ],
-        )
-
-    def _run_test_cycle(
-        self,
-        state_path: Path,
-        *,
-        pr_filter: set[int] | None = None,
-    ) -> int:
-        return watcher.run_cycle(
-            owner="octocat",
-            repo="example-repo",
-            repo_nwo="octocat/example-repo",
-            workspace="/tmp/example-repo",
-            state_path=state_path,
-            bot_login="my-agent",
-            pr_filter=pr_filter or set(),
-            snapshot_only=False,
-        )
-
     def test_initial_thread_stays_silent_when_bot_replied_last(self) -> None:
         pr = make_pr(
-            threads=[
+            review_threads=[
                 {
                     "id": "T1",
                     "isResolved": False,
@@ -284,15 +275,13 @@ class WatcherTests(unittest.TestCase):
                 }
             ]
         )
-        pr_state = watcher.get_pr_state({"prs": {}}, "14")
+        pr_state = PrState()
         self.assertEqual(watcher.evaluate_pr("main", pr, pr_state, "my-agent"), [])
 
     def test_human_thread_followup_triggers_review_feedback(self) -> None:
-        pr_state = watcher.get_pr_state({"prs": {}}, "14")
-        pr_state["initialized"] = True
-        pr_state["seen_review_comment_ids"] = [1, 2]
+        pr_state = PrState(initialized=True, seen_review_comment_ids={1, 2})
         pr = make_pr(
-            threads=[
+            review_threads=[
                 {
                     "id": "T1",
                     "isResolved": False,
@@ -324,11 +313,9 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(events[0]["details"]["threadComments"][0]["databaseId"], 3)
 
     def test_seen_thread_comment_is_not_reemitted(self) -> None:
-        pr_state = watcher.get_pr_state({"prs": {}}, "14")
-        pr_state["initialized"] = True
-        pr_state["seen_review_comment_ids"] = [3]
+        pr_state = PrState(initialized=True, seen_review_comment_ids={3})
         pr = make_pr(
-            threads=[
+            review_threads=[
                 {
                     "id": "T1",
                     "isResolved": False,
@@ -353,41 +340,39 @@ class WatcherTests(unittest.TestCase):
     def test_ready_to_merge_fires_when_review_decision_is_null(self) -> None:
         pr = make_pr(
             number=14,
-            base="main",
+            base_ref_name="main",
             review_decision=None,
             reviews=[make_approved_review()],
         )
-        events = watcher.evaluate_pr(
-            "main", pr, watcher.get_pr_state({"prs": {}}, "14"), "my-agent"
-        )
+        events = watcher.evaluate_pr("main", pr, PrState(), "my-agent")
         self.assertEqual([e["type"] for e in events], ["READY_TO_MERGE"])
 
     def test_ready_to_merge_blocked_for_stacked_child_pr(self) -> None:
         pr_child = make_pr(
             number=15,
-            base="feat/part-1",
-            head="feat/part-2",
+            base_ref_name="feat/part-1",
+            head_ref_name="feat/part-2",
             review_decision=None,
             reviews=[make_approved_review()],
         )
         events = watcher.evaluate_pr(
             "main",
             pr_child,
-            watcher.get_pr_state({"prs": {}}, "15"),
+            PrState(),
             "my-agent",
         )
         self.assertEqual(events, [])
 
     def test_approval_gate_rejects_reviewer_without_push_access(self) -> None:
-        pr = make_pr(
+        pr = PullRequest(
             number=20,
             review_decision="APPROVED",
             reviews=[
                 make_approved_review(
                     database_id=20,
-                    login="stranger",
-                    can_push=False,
-                    association="NONE",
+                    author="stranger",
+                    author_can_push_to_repository=False,
+                    author_association="NONE",
                 )
             ],
         )
@@ -396,15 +381,15 @@ class WatcherTests(unittest.TestCase):
         )
 
     def test_approval_gate_accepts_collaborator_with_push_access(self) -> None:
-        pr = make_pr(
+        pr = PullRequest(
             number=21,
             review_decision="APPROVED",
             reviews=[
                 make_approved_review(
                     database_id=21,
-                    login="octocat",
-                    can_push=True,
-                    association="COLLABORATOR",
+                    author="octocat",
+                    author_can_push_to_repository=True,
+                    author_association="COLLABORATOR",
                 )
             ],
         )
@@ -415,7 +400,7 @@ class WatcherTests(unittest.TestCase):
     def test_approval_gate_blocks_when_review_decision_requires_more_reviews(
         self,
     ) -> None:
-        pr = make_pr(
+        pr = PullRequest(
             number=23,
             review_decision="REVIEW_REQUIRED",
             reviews=[make_approved_review(database_id=23)],
@@ -425,20 +410,19 @@ class WatcherTests(unittest.TestCase):
         )
 
     def test_approval_gate_clears_dismissed_approval(self) -> None:
-        pr = make_pr(
+        pr = PullRequest(
             number=24,
             review_decision=None,
             reviews=[
                 make_approved_review(database_id=24),
-                {
-                    "databaseId": 25,
-                    "state": "DISMISSED",
-                    "submittedAt": "2026-12-26T05:00:00Z",
-                    "author": {"login": "octocat"},
-                    "authorAssociation": "OWNER",
-                    "authorCanPushToRepository": True,
-                    "body": "",
-                },
+                Review(
+                    database_id=25,
+                    state="DISMISSED",
+                    submitted_at="2026-12-26T05:00:00Z",
+                    author="octocat",
+                    author_association="OWNER",
+                    author_can_push_to_repository=True,
+                ),
             ],
         )
         self.assertEqual(
@@ -448,26 +432,26 @@ class WatcherTests(unittest.TestCase):
     def test_approval_gate_honors_opinionated_changes_requested_evicted_from_recent_reviews(
         self,
     ) -> None:
-        pr = make_pr(
+        pr = PullRequest(
             number=25,
             review_decision=None,
-            opinionated_reviews=[
-                {
-                    "state": "CHANGES_REQUESTED",
-                    "author": {"login": "alice"},
-                    "authorCanPushToRepository": True,
-                },
-                {
-                    "state": "APPROVED",
-                    "author": {"login": "bob"},
-                    "authorCanPushToRepository": True,
-                },
+            latest_opinionated_reviews=[
+                Review(
+                    state="CHANGES_REQUESTED",
+                    author="alice",
+                    author_can_push_to_repository=True,
+                ),
+                Review(
+                    state="APPROVED",
+                    author="bob",
+                    author_can_push_to_repository=True,
+                ),
             ],
             reviews=[
                 make_approved_review(
                     database_id=99,
-                    login="bob",
-                    association="COLLABORATOR",
+                    author="bob",
+                    author_association="COLLABORATOR",
                 )
             ],
         )
@@ -475,8 +459,7 @@ class WatcherTests(unittest.TestCase):
         self.assertFalse(approved)
 
     def test_review_feedback_ignores_untrusted_author_associations(self) -> None:
-        pr_state = watcher.get_pr_state({"prs": {}}, "26")
-        pr_state["initialized"] = True
+        pr_state = PrState(initialized=True)
         pr = make_pr(
             number=26,
             comments=[
@@ -499,8 +482,7 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(watcher.evaluate_pr("main", pr, pr_state, "my-agent"), [])
 
     def test_review_feedback_accepts_org_member_association(self) -> None:
-        pr_state = watcher.get_pr_state({"prs": {}}, "26")
-        pr_state["initialized"] = True
+        pr_state = PrState(initialized=True)
         pr = make_pr(
             number=26,
             comments=[
@@ -519,8 +501,7 @@ class WatcherTests(unittest.TestCase):
         )
 
     def test_review_feedback_accepts_collaborator_association(self) -> None:
-        pr_state = watcher.get_pr_state({"prs": {}}, "26")
-        pr_state["initialized"] = True
+        pr_state = PrState(initialized=True)
         pr = make_pr(
             number=26,
             comments=[
@@ -539,8 +520,8 @@ class WatcherTests(unittest.TestCase):
         )
 
     def test_ci_failure_fires_at_most_once_per_head_sha(self) -> None:
-        pr_state = watcher.get_pr_state({"prs": {}}, "14")
-        pr = self._make_failing_pr(14, "sha_fail", "Format")
+        pr_state = PrState()
+        pr = make_failing_pr(14, "sha_fail", "Format")
         first = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
         second = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
         self.assertEqual([e["type"] for e in first], ["CI_FAILED"])
@@ -549,7 +530,7 @@ class WatcherTests(unittest.TestCase):
     def test_cancelled_check_does_not_emit_ci_failed(self) -> None:
         pr_cancelled = make_pr(
             number=15,
-            head_oid="sha_cancelled",
+            head_ref_oid="sha_cancelled",
             rollup_state="FAILURE",
             reviews=[make_approved_review(database_id=11)],
             checks=[
@@ -565,7 +546,7 @@ class WatcherTests(unittest.TestCase):
         events = watcher.evaluate_pr(
             "main",
             pr_cancelled,
-            watcher.get_pr_state({"prs": {}}, "15"),
+            PrState(),
             "my-agent",
         )
         self.assertEqual(events, [])
@@ -589,16 +570,16 @@ class WatcherTests(unittest.TestCase):
     def test_dispatch_creates_new_conversation_when_none_recorded(self) -> None:
         uuid1 = "11111111-1111-1111-1111-111111111111"
         self.agent_api.next_ids = [uuid1]
-        pr_state: dict[str, Any] = {"conversation_id": None}
+        pr_state = PrState(conversation_id=None)
         action, cid = watcher.dispatch_to_agentapi(pr_state, "hello")
         self.assertEqual(action, "new-conversation")
         self.assertEqual(cid, uuid1)
-        self.assertEqual(pr_state["conversation_id"], uuid1)
+        self.assertEqual(pr_state.conversation_id, uuid1)
 
     def test_dispatch_reuses_existing_conversation(self) -> None:
         uuid1 = "11111111-1111-1111-1111-111111111111"
         self.agent_api.conversations.add(uuid1)
-        pr_state: dict[str, Any] = {"conversation_id": uuid1}
+        pr_state = PrState(conversation_id=uuid1)
         action, cid = watcher.dispatch_to_agentapi(pr_state, "followup")
         self.assertEqual(action, "send-message")
         self.assertEqual(cid, uuid1)
@@ -607,18 +588,18 @@ class WatcherTests(unittest.TestCase):
         stale_uuid = "11111111-1111-1111-1111-111111111111"
         uuid2 = "22222222-2222-2222-2222-222222222222"
         self.agent_api.next_ids = [uuid2]
-        pr_state: dict[str, Any] = {"conversation_id": stale_uuid}
+        pr_state = PrState(conversation_id=stale_uuid)
         action, cid = watcher.dispatch_to_agentapi(pr_state, "retry")
         self.assertEqual(action, "new-conversation")
         self.assertEqual(cid, uuid2)
-        self.assertEqual(pr_state["conversation_id"], uuid2)
+        self.assertEqual(pr_state.conversation_id, uuid2)
 
     def test_verify_github_signature_accepts_valid_hmac(self) -> None:
         payload = b'{"action":"submitted"}'
         secret = "super-secret"
         self.assertTrue(
             watcher.verify_github_signature(
-                secret, payload, self._sign_payload(secret, payload)
+                secret, payload, sign_payload(secret, payload)
             )
         )
 
@@ -631,7 +612,7 @@ class WatcherTests(unittest.TestCase):
 
     def test_verify_github_signature_fails_closed_on_empty_secret(self) -> None:
         payload = b'{"action":"submitted"}'
-        sig = self._sign_payload("super-secret", payload)
+        sig = sign_payload("super-secret", payload)
         self.assertFalse(watcher.verify_github_signature("", payload, sig))
 
     def test_webhook_server_health_endpoint_returns_ok(self) -> None:
@@ -662,7 +643,7 @@ class WatcherTests(unittest.TestCase):
             data=ping_body,
             headers={
                 "X-GitHub-Event": "ping",
-                "X-Hub-Signature-256": self._sign_payload(secret, ping_body),
+                "X-Hub-Signature-256": sign_payload(secret, ping_body),
             },
             method="POST",
         )
@@ -680,7 +661,7 @@ class WatcherTests(unittest.TestCase):
             data=ev_body,
             headers={
                 "X-GitHub-Event": "pull_request_review",
-                "X-Hub-Signature-256": self._sign_payload(secret, ev_body),
+                "X-Hub-Signature-256": sign_payload(secret, ev_body),
             },
             method="POST",
         )
@@ -909,51 +890,51 @@ class WatcherTests(unittest.TestCase):
         )
 
     def test_is_watched_pr_rejects_cross_repo_forks(self) -> None:
-        fork_pr = make_pr(number=30, author="my-agent", is_cross_repo=True)
+        fork_pr = PullRequest(number=30, author="my-agent", is_cross_repository=True)
         self.assertFalse(watcher.is_watched_pr(fork_pr, "my-agent"))
         self.assertFalse(watcher.is_watched_pr(fork_pr, "my-agent", pr_filter={30}))
 
     def test_is_watched_pr_filters_by_bot_login(self) -> None:
-        other_author_pr = make_pr(number=31, author="teammate")
-        bot_pr = make_pr(number=32, author="my-agent[bot]")
+        other_author_pr = PullRequest(number=31, author="teammate")
+        bot_pr = PullRequest(number=32, author="my-agent[bot]")
         self.assertFalse(watcher.is_watched_pr(other_author_pr, "my-agent"))
         self.assertTrue(watcher.is_watched_pr(bot_pr, "my-agent"))
 
     def test_is_watched_pr_rejects_empty_bot_login(self) -> None:
-        other_author_pr = make_pr(number=31, author="teammate")
+        other_author_pr = PullRequest(number=31, author="teammate")
         self.assertFalse(watcher.is_watched_pr(other_author_pr, ""))
         self.assertFalse(
             watcher.is_watched_pr(other_author_pr, "[bot]", pr_filter={31})
         )
 
     def test_is_trusted_commenter_rejects_empty_bot_login(self) -> None:
-        owner_comment = {
-            "author": {"login": "octocat"},
-            "authorAssociation": "OWNER",
-        }
+        owner_comment = Comment(
+            author="octocat",
+            author_association="OWNER",
+        )
         self.assertFalse(watcher.is_trusted_commenter(owner_comment, ""))
         self.assertFalse(watcher.is_trusted_commenter(owner_comment, "[bot]"))
 
     def test_is_trusted_commenter_normalizes_bot_login_suffix(self) -> None:
-        bot_comment = {
-            "author": {"login": "my-agent[bot]"},
-            "authorAssociation": "COLLABORATOR",
-            "authorCanPushToRepository": True,
-        }
+        bot_comment = Review(
+            author="my-agent[bot]",
+            author_association="COLLABORATOR",
+            author_can_push_to_repository=True,
+        )
         self.assertFalse(watcher.is_trusted_commenter(bot_comment, "My-Agent[bot]"))
 
     def test_is_approved_by_collaborator_rejects_empty_bot_login(self) -> None:
-        pr = make_pr(number=33, reviews=[make_approved_review(database_id=33)])
+        pr = PullRequest(number=33, reviews=[make_approved_review(database_id=33)])
         self.assertEqual(watcher.is_approved_by_collaborator(pr, ""), (False, []))
 
     def test_is_approved_by_collaborator_normalizes_bot_login_suffix(self) -> None:
-        pr = make_pr(
+        pr = PullRequest(
             number=34,
             reviews=[
                 make_approved_review(
                     database_id=34,
-                    login="my-agent[bot]",
-                    association="COLLABORATOR",
+                    author="my-agent[bot]",
+                    author_association="COLLABORATOR",
                 )
             ],
         )
@@ -962,78 +943,78 @@ class WatcherTests(unittest.TestCase):
         )
 
     def test_is_watched_pr_honors_explicit_pr_filter(self) -> None:
-        other_author_pr = make_pr(number=31, author="teammate")
-        bot_pr = make_pr(number=32, author="my-agent[bot]")
+        other_author_pr = PullRequest(number=31, author="teammate")
+        bot_pr = PullRequest(number=32, author="my-agent[bot]")
         self.assertTrue(
             watcher.is_watched_pr(other_author_pr, "my-agent", pr_filter={31})
         )
         self.assertFalse(watcher.is_watched_pr(bot_pr, "my-agent", pr_filter={31}))
 
     def test_run_cycle_skips_unwatched_prs_by_default(self) -> None:
-        fork_pr = self._make_failing_pr(30, "sha_fork_fail", "CI", is_cross_repo=True)
-        other_pr = self._make_failing_pr(31, "sha_other_fail", "CI", author="teammate")
+        fork_pr = make_failing_pr(30, "sha_fork_fail", "CI", is_cross_repository=True)
+        other_pr = make_failing_pr(31, "sha_other_fail", "CI", author="teammate")
         self.github.set_prs([fork_pr, other_pr])
 
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "state.json"
-            dispatched = self._run_test_cycle(state_path)
+            dispatched = run_test_cycle(state_path)
             self.assertEqual(dispatched, 0)
-            self.assertEqual(watcher.load_state(state_path), {"prs": {}})
+            self.assertEqual(watcher.load_state(state_path), StateFile())
 
     def test_run_cycle_explicit_pr_filter_allows_same_origin_only(self) -> None:
-        fork_pr = self._make_failing_pr(30, "sha_fork_fail", "CI", is_cross_repo=True)
-        other_pr = self._make_failing_pr(31, "sha_other_fail", "CI", author="teammate")
+        fork_pr = make_failing_pr(30, "sha_fork_fail", "CI", is_cross_repository=True)
+        other_pr = make_failing_pr(31, "sha_other_fail", "CI", author="teammate")
         self.github.set_prs([fork_pr, other_pr])
         self.agent_api.next_ids = ["conv-31"]
 
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "state.json"
-            dispatched = self._run_test_cycle(state_path, pr_filter={30, 31})
+            dispatched = run_test_cycle(state_path, pr_filter={30, 31})
             self.assertEqual(dispatched, 1)
             saved = watcher.load_state(state_path)
-            self.assertEqual(list(saved["prs"].keys()), ["31"])
-            self.assertEqual(saved["prs"]["31"]["conversation_id"], "conv-31")
+            self.assertEqual(list(saved.prs.keys()), ["31"])
+            self.assertEqual(saved.prs["31"].conversation_id, "conv-31")
 
     def test_run_cycle_isolates_dispatch_failure(self) -> None:
-        pr1 = self._make_failing_pr(1, "sha1", "Lint")
-        pr2 = self._make_failing_pr(2, "sha2", "Test")
-        pr3 = self._make_failing_pr(3, "sha3", "Build")
+        pr1 = make_failing_pr(1, "sha1", "Lint")
+        pr2 = make_failing_pr(2, "sha2", "Test")
+        pr3 = make_failing_pr(3, "sha3", "Build")
         self.github.set_prs([pr1, pr2, pr3])
         self.agent_api.next_ids = ["conv-1", "conv-3"]
         self.agent_api.fail_new_for_substrings = ("PR #2",)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "state.json"
-            dispatched = self._run_test_cycle(state_path)
+            dispatched = run_test_cycle(state_path)
 
             self.assertEqual(dispatched, 2)
             saved = watcher.load_state(state_path)
-            self.assertEqual(saved["prs"]["1"]["conversation_id"], "conv-1")
-            self.assertEqual(saved["prs"]["1"]["reported_ci_failure_shas"], ["sha1"])
-            self.assertEqual(saved["prs"]["3"]["conversation_id"], "conv-3")
-            self.assertEqual(saved["prs"]["3"]["reported_ci_failure_shas"], ["sha3"])
-            self.assertFalse(saved["prs"]["2"]["initialized"])
-            self.assertEqual(saved["prs"]["2"]["reported_ci_failure_shas"], [])
+            self.assertEqual(saved.prs["1"].conversation_id, "conv-1")
+            self.assertEqual(saved.prs["1"].reported_ci_failure_shas, {"sha1"})
+            self.assertEqual(saved.prs["3"].conversation_id, "conv-3")
+            self.assertEqual(saved.prs["3"].reported_ci_failure_shas, {"sha3"})
+            self.assertFalse(saved.prs["2"].initialized)
+            self.assertEqual(saved.prs["2"].reported_ci_failure_shas, set())
 
     def test_run_cycle_retries_failed_pr_on_next_cycle(self) -> None:
-        pr1 = self._make_failing_pr(1, "sha1", "Lint")
-        pr2 = self._make_failing_pr(2, "sha2", "Test")
+        pr1 = make_failing_pr(1, "sha1", "Lint")
+        pr2 = make_failing_pr(2, "sha2", "Test")
         self.github.set_prs([pr1, pr2])
         self.agent_api.next_ids = ["conv-1", "conv-2"]
         self.agent_api.fail_new_for_substrings = ("PR #2",)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "state.json"
-            self._run_test_cycle(state_path)
+            run_test_cycle(state_path)
 
             self.agent_api.fail_new_for_substrings = ()
-            dispatched = self._run_test_cycle(state_path)
+            dispatched = run_test_cycle(state_path)
 
             self.assertEqual(dispatched, 1)
             saved = watcher.load_state(state_path)
-            self.assertEqual(saved["prs"]["1"]["conversation_id"], "conv-1")
-            self.assertEqual(saved["prs"]["2"]["conversation_id"], "conv-2")
-            self.assertEqual(saved["prs"]["2"]["reported_ci_failure_shas"], ["sha2"])
+            self.assertEqual(saved.prs["1"].conversation_id, "conv-1")
+            self.assertEqual(saved.prs["2"].conversation_id, "conv-2")
+            self.assertEqual(saved.prs["2"].reported_ci_failure_shas, {"sha2"})
 
     def test_run_cycle_prunes_closed_prs_from_state(self) -> None:
         pr1 = make_pr(number=1)
@@ -1041,48 +1022,207 @@ class WatcherTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "state.json"
-            watcher.save_state(state_path, {"prs": {"99": {"initialized": True}}})
-            self._run_test_cycle(state_path)
+            watcher.save_state(
+                state_path,
+                StateFile(prs={"99": PrState(initialized=True)}),
+            )
+            run_test_cycle(state_path)
 
             saved = watcher.load_state(state_path)
-            self.assertNotIn("99", saved["prs"])
-            self.assertIn("1", saved["prs"])
+            self.assertNotIn("99", saved.prs)
+            self.assertIn("1", saved.prs)
 
     def test_load_state_recovers_from_corrupt_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "state.json"
             state_path.write_text("{corrupt json", encoding="utf-8")
-            self.assertEqual(watcher.load_state(state_path), {"prs": {}})
+            self.assertEqual(watcher.load_state(state_path), StateFile())
 
     def test_load_state_recovers_from_invalid_structure(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "state.json"
             state_path.write_text('["not", "a", "dict"]', encoding="utf-8")
-            self.assertEqual(watcher.load_state(state_path), {"prs": {}})
+            self.assertEqual(watcher.load_state(state_path), StateFile())
+
+    def test_load_state_recovers_from_non_dict_pr_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            state_path.write_text('{"prs": {"14": "invalid"}}', encoding="utf-8")
+            self.assertEqual(watcher.load_state(state_path), StateFile())
+
+    def test_save_state_writes_sorted_lists_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            watcher.save_state(
+                state_path,
+                StateFile(
+                    prs={
+                        "14": PrState(
+                            initialized=True,
+                            conversation_id="conv-14",
+                            seen_review_ids={3, 1, 2},
+                            seen_review_comment_ids={20, 10},
+                            seen_issue_comment_ids={300, 100},
+                            reported_ci_failure_shas={"sha-b", "sha-a"},
+                            reported_merge_ready_shas={"sha-z", "sha-m"},
+                        )
+                    }
+                ),
+            )
+            raw = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                raw,
+                {
+                    "prs": {
+                        "14": {
+                            "conversation_id": "conv-14",
+                            "initialized": True,
+                            "reported_ci_failure_shas": ["sha-a", "sha-b"],
+                            "reported_merge_ready_shas": ["sha-m", "sha-z"],
+                            "seen_issue_comment_ids": [100, 300],
+                            "seen_review_comment_ids": [10, 20],
+                            "seen_review_ids": [1, 2, 3],
+                        }
+                    }
+                },
+            )
+
+    def test_load_state_defaults_missing_pr_state_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            state_path.write_text(
+                '{"prs": {"14": {"initialized": true}}}', encoding="utf-8"
+            )
+            loaded = watcher.load_state(state_path)
+            self.assertEqual(
+                loaded,
+                StateFile(prs={"14": PrState(initialized=True)}),
+            )
 
     def test_fetch_open_prs_paginates_across_pages(self) -> None:
         self.github.set_prs([{"number": 1}, {"number": 2}], page_size=1)
         branch, prs = watcher.fetch_open_prs("octocat", "example-repo")
 
         self.assertEqual(branch, "main")
-        self.assertEqual([p["number"] for p in prs], [1, 2])
+        self.assertEqual([p.number for p in prs], [1, 2])
+
+    def test_fetch_open_prs_validates_graphql_connections_and_check_union(
+        self,
+    ) -> None:
+        self.github.set_prs(
+            [
+                {
+                    "number": 7,
+                    "title": "GraphQL payload",
+                    "url": "https://github.com/octocat/example-repo/pull/7",
+                    "isDraft": False,
+                    "isCrossRepository": False,
+                    "author": {"login": "my-agent"},
+                    "baseRefName": "main",
+                    "headRefName": "feat/typed",
+                    "headRefOid": "deadbeef",
+                    "mergeStateStatus": "CLEAN",
+                    "reviewDecision": "APPROVED",
+                    "latestOpinionatedReviews": {
+                        "nodes": [
+                            {
+                                "state": "APPROVED",
+                                "author": {"login": "octocat"},
+                                "authorCanPushToRepository": True,
+                            }
+                        ]
+                    },
+                    "reviews": {
+                        "nodes": [
+                            {
+                                "databaseId": 10,
+                                "state": "APPROVED",
+                                "submittedAt": "2026-12-26T04:00:00Z",
+                                "author": {"login": "octocat"},
+                                "authorAssociation": "OWNER",
+                                "authorCanPushToRepository": True,
+                                "body": "",
+                            }
+                        ]
+                    },
+                    "comments": {"nodes": []},
+                    "reviewThreads": {
+                        "nodes": [
+                            {
+                                "id": "T1",
+                                "isResolved": False,
+                                "path": "watcher.py",
+                                "line": 42,
+                                "rootComments": {"nodes": [{"databaseId": 1}]},
+                                "comments": {
+                                    "nodes": [
+                                        {
+                                            "databaseId": 2,
+                                            "createdAt": "2026-12-26T05:00:00Z",
+                                            "author": {"login": "octocat"},
+                                            "authorAssociation": "OWNER",
+                                            "body": "Nit",
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    },
+                    "commits": {
+                        "nodes": [
+                            {
+                                "commit": {
+                                    "oid": "deadbeef",
+                                    "statusCheckRollup": {
+                                        "state": "SUCCESS",
+                                        "contexts": {
+                                            "pageInfo": {"hasNextPage": False},
+                                            "nodes": [
+                                                {
+                                                    "__typename": "CheckRun",
+                                                    "name": "CI",
+                                                    "status": "COMPLETED",
+                                                    "conclusion": "SUCCESS",
+                                                    "detailsUrl": "https://example.com/ci",
+                                                },
+                                                {
+                                                    "__typename": "StatusContext",
+                                                    "context": "ci/legacy",
+                                                    "state": "SUCCESS",
+                                                    "targetUrl": "https://example.com/legacy",
+                                                },
+                                            ],
+                                        },
+                                    },
+                                }
+                            }
+                        ]
+                    },
+                }
+            ]
+        )
+
+        _, prs = watcher.fetch_open_prs("octocat", "example-repo")
+        pr = prs[0]
+        self.assertIsInstance(pr, PullRequest)
+        self.assertEqual(pr.author, "my-agent")
+        self.assertEqual(pr.review_threads[0].root_comments, [1])
+        contexts = pr.commits[0].status_check_rollup.contexts.nodes
+        self.assertIsInstance(contexts[0], CheckRun)
+        self.assertIsInstance(contexts[1], StatusContext)
 
     def test_ready_to_merge_blocked_when_merge_state_behind(self) -> None:
         pr = make_pr(
             number=40, reviews=[make_approved_review()], merge_state_status="BEHIND"
         )
-        events = watcher.evaluate_pr(
-            "main", pr, watcher.get_pr_state({"prs": {}}, "40"), "my-agent"
-        )
+        events = watcher.evaluate_pr("main", pr, PrState(), "my-agent")
         self.assertEqual(events, [])
 
     def test_ready_to_merge_blocked_when_merge_state_missing(self) -> None:
         pr = make_pr(
             number=40, reviews=[make_approved_review()], merge_state_status=None
         )
-        events = watcher.evaluate_pr(
-            "main", pr, watcher.get_pr_state({"prs": {}}, "40"), "my-agent"
-        )
+        events = watcher.evaluate_pr("main", pr, PrState(), "my-agent")
         self.assertEqual(events, [])
 
     def test_commented_review_with_body_blocks_ready_to_merge(self) -> None:
@@ -1101,9 +1241,7 @@ class WatcherTests(unittest.TestCase):
                 },
             ],
         )
-        pr_state = watcher.get_pr_state({"prs": {}}, "41")
-        pr_state["initialized"] = True
-        pr_state["seen_review_ids"] = [10]
+        pr_state = PrState(initialized=True, seen_review_ids={10})
 
         events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
         self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
@@ -1111,7 +1249,7 @@ class WatcherTests(unittest.TestCase):
     def test_ci_failed_waits_while_sibling_check_pending(self) -> None:
         pr = make_pr(
             number=42,
-            head_oid="sha_mixed",
+            head_ref_oid="sha_mixed",
             rollup_state="FAILURE",
             checks=[
                 {
@@ -1130,15 +1268,13 @@ class WatcherTests(unittest.TestCase):
                 },
             ],
         )
-        events = watcher.evaluate_pr(
-            "main", pr, watcher.get_pr_state({"prs": {}}, "42"), "my-agent"
-        )
+        events = watcher.evaluate_pr("main", pr, PrState(), "my-agent")
         self.assertEqual(events, [])
 
     def test_ci_failed_reports_all_failed_checks_when_completed(self) -> None:
         pr = make_pr(
             number=42,
-            head_oid="sha_mixed",
+            head_ref_oid="sha_mixed",
             rollup_state="FAILURE",
             checks=[
                 {
@@ -1157,18 +1293,14 @@ class WatcherTests(unittest.TestCase):
                 },
             ],
         )
-        events = watcher.evaluate_pr(
-            "main", pr, watcher.get_pr_state({"prs": {}}, "42"), "my-agent"
-        )
+        events = watcher.evaluate_pr("main", pr, PrState(), "my-agent")
         self.assertEqual([e["type"] for e in events], ["CI_FAILED"])
         self.assertEqual(
             [c["name"] for c in events[0]["details"]["failedChecks"]], ["Lint", "Test"]
         )
 
     def test_issue_comment_not_masked_by_seen_review_comment_id(self) -> None:
-        pr_state = watcher.get_pr_state({"prs": {}}, "43")
-        pr_state["initialized"] = True
-        pr_state["seen_review_comment_ids"] = [100]
+        pr_state = PrState(initialized=True, seen_review_comment_ids={100})
         pr = make_pr(
             number=43,
             comments=[
@@ -1187,12 +1319,10 @@ class WatcherTests(unittest.TestCase):
         )
 
     def test_long_thread_preserves_root_comment_id(self) -> None:
-        pr_state = watcher.get_pr_state({"prs": {}}, "44")
-        pr_state["initialized"] = True
-        pr_state["seen_review_comment_ids"] = [100]
+        pr_state = PrState(initialized=True, seen_review_comment_ids={100})
         pr = make_pr(
             number=44,
-            threads=[
+            review_threads=[
                 {
                     "id": "T_LONG",
                     "isResolved": False,
@@ -1298,7 +1428,7 @@ class WatcherTests(unittest.TestCase):
             data=payload,
             headers={
                 "X-GitHub-Event": "pull_request_review",
-                "X-Hub-Signature-256": self._sign_payload(secret, payload),
+                "X-Hub-Signature-256": sign_payload(secret, payload),
             },
             method="POST",
         )
@@ -1320,7 +1450,7 @@ class WatcherTests(unittest.TestCase):
             data=payload,
             headers={
                 "X-GitHub-Event": "pull_request_review",
-                "X-Hub-Signature-256": self._sign_payload(secret, payload),
+                "X-Hub-Signature-256": sign_payload(secret, payload),
             },
             method="POST",
         )
@@ -1338,14 +1468,13 @@ class WatcherTests(unittest.TestCase):
         )
 
     def test_summarize_checks_returns_none_when_rollup_missing(self) -> None:
-        pr = make_pr()
-        pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = None
+        pr = make_pr(rollup_state=None)
         self.assertEqual(watcher.summarize_checks(pr), ("NONE", []))
 
     def test_summarize_checks_returns_pending_when_commit_oid_lags_head_oid(
         self,
     ) -> None:
-        pr = make_pr(head_oid="new_sha", commit_oid="old_sha")
+        pr = make_pr(head_ref_oid="new_sha", commit_oid="old_sha")
         self.assertEqual(watcher.summarize_checks(pr), ("PENDING", []))
 
     def test_summarize_checks_honors_rollup_failure_when_contexts_truncated(
@@ -1363,7 +1492,7 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(watcher.summarize_checks(pr), ("PENDING", []))
 
     def test_open_prs_query_omits_unused_updated_at_field(self) -> None:
-        self.assertNotIn("updatedAt", watcher.OPEN_PRS_QUERY)
+        self.assertNotIn("updatedAt", OPEN_PRS_QUERY)
 
     def test_summarize_checks_returns_pending_for_pending_status_context(self) -> None:
         pr = make_pr(
@@ -1453,14 +1582,14 @@ class WatcherTests(unittest.TestCase):
                 }
             ],
         )
-        pr_state = watcher.get_pr_state({"prs": {}}, "50")
+        pr_state = PrState()
 
         events = watcher.evaluate_pr(
             "main", pr, pr_state, "my-agent", snapshot_only=True
         )
         self.assertEqual(events, [])
-        self.assertTrue(pr_state["initialized"])
-        self.assertIn(500, pr_state["seen_issue_comment_ids"])
+        self.assertTrue(pr_state.initialized)
+        self.assertIn(500, pr_state.seen_issue_comment_ids)
 
     def test_new_pr_level_comment_triggers_review_feedback(self) -> None:
         pr = make_pr(
@@ -1482,9 +1611,7 @@ class WatcherTests(unittest.TestCase):
                 },
             ],
         )
-        pr_state = watcher.get_pr_state({"prs": {}}, "50")
-        pr_state["initialized"] = True
-        pr_state["seen_issue_comment_ids"] = [500]
+        pr_state = PrState(initialized=True, seen_issue_comment_ids={500})
 
         events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
         self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
@@ -1498,9 +1625,7 @@ class WatcherTests(unittest.TestCase):
             is_draft=True,
             reviews=[make_approved_review(database_id=50)],
         )
-        events = watcher.evaluate_pr(
-            "main", pr, watcher.get_pr_state({"prs": {}}, "51"), "my-agent"
-        )
+        events = watcher.evaluate_pr("main", pr, PrState(), "my-agent")
         self.assertEqual(events, [])
 
     def test_ready_to_merge_allowed_when_merge_state_has_hooks(self) -> None:
@@ -1509,9 +1634,7 @@ class WatcherTests(unittest.TestCase):
             merge_state_status="HAS_HOOKS",
             reviews=[make_approved_review(database_id=50)],
         )
-        events = watcher.evaluate_pr(
-            "main", pr, watcher.get_pr_state({"prs": {}}, "52"), "my-agent"
-        )
+        events = watcher.evaluate_pr("main", pr, PrState(), "my-agent")
         self.assertEqual([e["type"] for e in events], ["READY_TO_MERGE"])
 
     def test_sidecar_json_declares_all_referenced_template_vars(self) -> None:

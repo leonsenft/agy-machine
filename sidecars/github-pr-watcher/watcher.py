@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.15"
-# dependencies = []
+# dependencies = ["pydantic>=2"]
 # ///
 """Antigravity Desktop App Sidecar: Silent GitHub PR Lifecycle Watcher.
 
@@ -35,7 +35,6 @@ Trigger modes:
 from __future__ import annotations
 
 import argparse
-import copy
 import hashlib
 import hmac
 import http.server
@@ -53,96 +52,16 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
-OPEN_PRS_QUERY = """
-query($owner: String!, $repo: String!, $cursor: String) {
-  repository(owner: $owner, name: $repo) {
-    defaultBranchRef { name }
-    pullRequests(states: OPEN, first: 50, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        number
-        title
-        url
-        isDraft
-        isCrossRepository
-        author { login }
-        baseRefName
-        headRefName
-        headRefOid
-        mergeStateStatus
-        reviewDecision
-        latestOpinionatedReviews(first: 100) {
-          nodes {
-            state
-            author { login }
-            authorCanPushToRepository
-          }
-        }
-        reviews(last: 30) {
-          nodes {
-            databaseId
-            state
-            submittedAt
-            author { login }
-            authorAssociation
-            authorCanPushToRepository
-            body
-          }
-        }
-        comments(last: 30) {
-          nodes {
-            databaseId
-            createdAt
-            author { login }
-            authorAssociation
-            body
-          }
-        }
-        reviewThreads(first: 100) {
-          nodes {
-            id
-            isResolved
-            path
-            line
-            rootComments: comments(first: 1) {
-              nodes {
-                databaseId
-              }
-            }
-            comments(last: 30) {
-              nodes {
-                databaseId
-                createdAt
-                author { login }
-                authorAssociation
-                body
-              }
-            }
-          }
-        }
-        commits(last: 1) {
-          nodes {
-            commit {
-              oid
-              statusCheckRollup {
-                state
-                contexts(first: 100) {
-                  pageInfo { hasNextPage }
-                  nodes {
-                    __typename
-                    ... on CheckRun { name status conclusion detailsUrl }
-                    ... on StatusContext { context state targetUrl }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}
-""".strip()
+from github_schema import (
+    OPEN_PRS_QUERY,
+    CheckRun,
+    Comment,
+    PullRequest,
+    RepositoryOpenPrsPage,
+    Review,
+    StatusContext,
+)
+from state import PrState, StateFile
 
 FAILING_CONCLUSIONS = {
     "FAILURE",
@@ -276,21 +195,21 @@ def fetch_open_prs(
     owner: str,
     repo: str,
     workspace: str = "",
-) -> tuple[str, list[dict[str, Any]]]:
+) -> tuple[str, list[PullRequest]]:
     default_branch: str | None = None
-    all_prs: list[dict[str, Any]] = []
+    all_prs: list[PullRequest] = []
     cursor: str | None = None
 
     for _ in range(MAX_OPEN_PR_PAGES):
         repo_data = _github_api.fetch_open_prs_page(owner, repo, cursor, workspace)
-        if default_branch is None:
-            default_branch = (repo_data.get("defaultBranchRef") or {}).get("name")
-        pr_conn = repo_data.get("pullRequests") or {}
-        all_prs.extend(pr_conn.get("nodes") or [])
-        page_info = pr_conn.get("pageInfo") or {}
-        if not page_info.get("hasNextPage") or not page_info.get("endCursor"):
+        page = RepositoryOpenPrsPage.model_validate(repo_data)
+        if default_branch is None and page.default_branch:
+            default_branch = page.default_branch
+        all_prs.extend(page.pull_requests.nodes)
+        page_info = page.pull_requests.page_info
+        if not page_info.has_next_page or not page_info.end_cursor:
             break
-        cursor = page_info["endCursor"]
+        cursor = page_info.end_cursor
     return default_branch or DEFAULT_BRANCH, all_prs
 
 
@@ -309,100 +228,74 @@ def default_state_file() -> Path:
     )
 
 
-def load_state(path: Path) -> dict[str, Any]:
+def load_state(path: Path) -> StateFile:
     if not path.exists():
-        return {"prs": {}}
+        return StateFile()
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(loaded, dict) or not isinstance(loaded.get("prs"), dict):
-            raise ValueError("expected JSON object with 'prs' mapping")
-        return loaded
+        return StateFile.model_validate_json(path.read_text(encoding="utf-8"))
     except Exception as exc:
         log(
             f"WARNING: failed to load state file {path} ({exc}); starting with empty state"
         )
-        return {"prs": {}}
+        return StateFile()
 
 
-def save_state(path: Path, state: dict[str, Any]) -> None:
+def save_state(path: Path, state: StateFile) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.write_text(state.model_dump_json(indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
 
 
-def get_pr_state(state: dict[str, Any], pr_key: str) -> dict[str, Any]:
-    prs = state.setdefault("prs", {})
-    if pr_key not in prs:
-        prs[pr_key] = {
-            "initialized": False,
-            "conversation_id": None,
-            "seen_review_ids": [],
-            "seen_review_comment_ids": [],
-            "seen_issue_comment_ids": [],
-            "reported_ci_failure_shas": [],
-            "reported_merge_ready_shas": [],
-        }
-    return prs[pr_key]
-
-
-def summarize_checks(pr: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
-    commit_nodes = (pr.get("commits") or {}).get("nodes") or []
-    if not commit_nodes:
+def summarize_checks(pr: PullRequest) -> tuple[str, list[dict[str, Any]]]:
+    if not pr.commits:
         return "UNKNOWN", []
-    commit = commit_nodes[-1].get("commit") or {}
-    commit_oid = commit.get("oid") or ""
-    head_oid = pr.get("headRefOid") or ""
-    if commit_oid and head_oid and commit_oid != head_oid:
+    commit = pr.commits[-1]
+    if commit.oid and pr.head_ref_oid and commit.oid != pr.head_ref_oid:
         return "PENDING", []
 
-    rollup = commit.get("statusCheckRollup")
+    rollup = commit.status_check_rollup
     if not rollup:
         return "NONE", []
-    contexts_conn = rollup.get("contexts") or {}
-    contexts = contexts_conn.get("nodes") or []
-    has_more_contexts = bool((contexts_conn.get("pageInfo") or {}).get("hasNextPage"))
+    contexts = rollup.contexts.nodes
+    has_more_contexts = rollup.contexts.page_info.has_next_page
     failed: list[dict[str, Any]] = []
     pending = False
     cancelled = False
     passed = 0
     for ctx in contexts:
-        typename = ctx.get("__typename")
-        if typename == "CheckRun":
-            status = (ctx.get("status") or "").upper()
-            conclusion = (ctx.get("conclusion") or "").upper()
-            if status != "COMPLETED":
+        if isinstance(ctx, CheckRun):
+            if ctx.status != "COMPLETED":
                 pending = True
-            elif conclusion in FAILING_CONCLUSIONS:
+            elif ctx.conclusion in FAILING_CONCLUSIONS:
                 failed.append(
                     {
-                        "name": ctx.get("name"),
-                        "conclusion": conclusion,
-                        "url": ctx.get("detailsUrl"),
+                        "name": ctx.name,
+                        "conclusion": ctx.conclusion,
+                        "url": ctx.details_url,
                     }
                 )
-            elif conclusion in {"SUCCESS", "NEUTRAL", "SKIPPED"}:
+            elif ctx.conclusion in {"SUCCESS", "NEUTRAL", "SKIPPED"}:
                 passed += 1
             else:
                 cancelled = True
-        elif typename == "StatusContext":
-            st = (ctx.get("state") or "").upper()
-            if st in PENDING_STATUS_STATES:
+        elif isinstance(ctx, StatusContext):
+            if ctx.state in PENDING_STATUS_STATES:
                 pending = True
-            elif st in FAILING_STATUS_STATES:
+            elif ctx.state in FAILING_STATUS_STATES:
                 failed.append(
                     {
-                        "name": ctx.get("context"),
-                        "conclusion": st,
-                        "url": ctx.get("targetUrl"),
+                        "name": ctx.context,
+                        "conclusion": ctx.state,
+                        "url": ctx.target_url,
                     }
                 )
-            elif st == "SUCCESS":
+            elif ctx.state == "SUCCESS":
                 passed += 1
             else:
                 cancelled = True
 
-    rollup_state = (rollup.get("state") or "").upper()
+    rollup_state = rollup.state
     if pending:
         return "PENDING", []
     if failed:
@@ -417,7 +310,7 @@ def summarize_checks(pr: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
                 {
                     "name": "<additional check outside first 100 contexts>",
                     "conclusion": rollup_state,
-                    "url": pr.get("url"),
+                    "url": pr.url,
                 }
             ]
         if rollup_state != "SUCCESS":
@@ -427,7 +320,7 @@ def summarize_checks(pr: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
     return rollup_state or "UNKNOWN", []
 
 
-def is_trusted_commenter(item: dict[str, Any], bot_login: str) -> bool:
+def is_trusted_commenter(item: Review | Comment, bot_login: str) -> bool:
     """Return True if a review/comment author is allowed to trigger REVIEW_FEEDBACK.
 
     Requires a non-empty ``bot_login`` and excludes it so the agent's own inline
@@ -438,36 +331,32 @@ def is_trusted_commenter(item: dict[str, Any], bot_login: str) -> bool:
     normalized_bot = normalize_login(bot_login)
     if not normalized_bot:
         return False
-    author = normalize_login((item.get("author") or {}).get("login"))
+    author = normalize_login(item.author)
     if not author or author == normalized_bot:
         return False
-    if bool(item.get("authorCanPushToRepository")):
+    if isinstance(item, Review) and item.author_can_push_to_repository:
         return True
-    assoc = (item.get("authorAssociation") or "").upper()
-    return assoc in TRUSTED_COMMENT_ASSOCIATIONS
+    return item.author_association in TRUSTED_COMMENT_ASSOCIATIONS
 
 
 def _collect_decisive_reviews(
-    pr: dict[str, Any],
+    pr: PullRequest,
     normalized_bot: str,
 ) -> dict[str, str]:
     latest_decisive: dict[str, str] = {}
-    opinionated = (pr.get("latestOpinionatedReviews") or {}).get("nodes") or []
-    reviews = (pr.get("reviews") or {}).get("nodes") or []
-    for rev in [*opinionated, *reviews]:
-        author = normalize_login((rev.get("author") or {}).get("login"))
+    for rev in [*pr.latest_opinionated_reviews, *pr.reviews]:
+        author = normalize_login(rev.author)
         if not author or author == normalized_bot:
             continue
-        if not bool(rev.get("authorCanPushToRepository")):
+        if not rev.author_can_push_to_repository:
             continue
-        st = (rev.get("state") or "").upper()
-        if st in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
-            latest_decisive[author] = st
+        if rev.state in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+            latest_decisive[author] = rev.state
     return latest_decisive
 
 
 def is_approved_by_collaborator(
-    pr: dict[str, Any],
+    pr: PullRequest,
     bot_login: str,
 ) -> tuple[bool, list[str]]:
     normalized_bot = normalize_login(bot_login)
@@ -479,9 +368,8 @@ def is_approved_by_collaborator(
     has_changes_requested = any(
         st == "CHANGES_REQUESTED" for st in latest_decisive.values()
     )
-    review_decision = (pr.get("reviewDecision") or "").upper()
     if (
-        review_decision in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"}
+        pr.review_decision in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"}
         or has_changes_requested
     ):
         return False, approvers
@@ -490,52 +378,40 @@ def is_approved_by_collaborator(
 
 def evaluate_pr(
     default_branch: str,
-    pr: dict[str, Any],
-    pr_state: dict[str, Any],
+    pr: PullRequest,
+    pr_state: PrState,
     bot_login: str,
     snapshot_only: bool = False,
 ) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
-    pr_number = int(pr["number"])
-    head_oid = pr.get("headRefOid") or ""
+    head_oid = pr.head_ref_oid
     base_meta = {
-        "pr": pr_number,
-        "title": pr.get("title"),
-        "url": pr.get("url"),
-        "baseRefName": pr.get("baseRefName"),
-        "headRefName": pr.get("headRefName"),
+        "pr": pr.number,
+        "title": pr.title,
+        "url": pr.url,
+        "baseRefName": pr.base_ref_name,
+        "headRefName": pr.head_ref_name,
         "headRefOid": head_oid,
     }
 
-    seen_reviews = set(pr_state.get("seen_review_ids") or [])
-    seen_review_comments = set(pr_state.get("seen_review_comment_ids") or [])
-    seen_issue_comments = set(pr_state.get("seen_issue_comment_ids") or [])
-    reported_ci_shas = set(pr_state.get("reported_ci_failure_shas") or [])
-    reported_merge_shas = set(pr_state.get("reported_merge_ready_shas") or [])
-    initialized = bool(pr_state.get("initialized"))
-
     new_reviews: list[dict[str, Any]] = []
     all_review_ids: set[int] = set()
-    for rev in (pr.get("reviews") or {}).get("nodes") or []:
-        db_id = rev.get("databaseId")
-        if db_id is None:
+    for rev in pr.reviews:
+        if rev.database_id is None:
             continue
-        db_id = int(db_id)
-        all_review_ids.add(db_id)
-        if db_id in seen_reviews:
+        all_review_ids.add(rev.database_id)
+        if rev.database_id in pr_state.seen_review_ids:
             continue
-        author = (rev.get("author") or {}).get("login")
-        rev_state = (rev.get("state") or "").upper()
-        body = (rev.get("body") or "").strip()
+        body = rev.body.strip()
         if is_trusted_commenter(rev, bot_login) and (
-            rev_state in {"CHANGES_REQUESTED", "APPROVED"} or bool(body)
+            rev.state in {"CHANGES_REQUESTED", "APPROVED"} or bool(body)
         ):
             new_reviews.append(
                 {
-                    "databaseId": db_id,
-                    "author": author,
-                    "state": rev_state,
-                    "submittedAt": rev.get("submittedAt"),
+                    "databaseId": rev.database_id,
+                    "author": rev.author,
+                    "state": rev.state,
+                    "submittedAt": rev.submitted_at,
                     "body": body,
                 }
             )
@@ -543,76 +419,69 @@ def evaluate_pr(
     new_thread_comments: list[dict[str, Any]] = []
     unresolved_count = 0
     all_review_comment_ids: set[int] = set()
-    for thread in (pr.get("reviewThreads") or {}).get("nodes") or []:
-        is_resolved = bool(thread.get("isResolved"))
-        if not is_resolved:
+    for thread in pr.review_threads:
+        if not thread.is_resolved:
             unresolved_count += 1
-        t_comments = (thread.get("comments") or {}).get("nodes") or []
-        root_nodes = (thread.get("rootComments") or {}).get("nodes") or []
+        t_comments = thread.comments
         root_db_id = (
-            root_nodes[0].get("databaseId")
-            if root_nodes
-            else (t_comments[0].get("databaseId") if t_comments else None)
+            thread.root_comments[0]
+            if thread.root_comments
+            else (t_comments[0].database_id if t_comments else None)
         )
         for idx, c in enumerate(t_comments):
-            db_id = c.get("databaseId")
-            if db_id is None:
+            if c.database_id is None:
                 continue
-            db_id = int(db_id)
-            all_review_comment_ids.add(db_id)
-            if db_id in seen_review_comments:
+            all_review_comment_ids.add(c.database_id)
+            if c.database_id in pr_state.seen_review_comment_ids:
                 continue
-            author = (c.get("author") or {}).get("login")
             if not is_trusted_commenter(c, bot_login):
                 continue
-            if not initialized and (is_resolved or idx != len(t_comments) - 1):
+            if not pr_state.initialized and (
+                thread.is_resolved or idx != len(t_comments) - 1
+            ):
                 continue
             new_thread_comments.append(
                 {
-                    "threadId": thread.get("id"),
+                    "threadId": thread.id,
                     "rootCommentId": root_db_id,
-                    "databaseId": db_id,
-                    "path": thread.get("path"),
-                    "line": thread.get("line"),
-                    "author": author,
-                    "createdAt": c.get("createdAt"),
-                    "body": (c.get("body") or "").strip(),
+                    "databaseId": c.database_id,
+                    "path": thread.path,
+                    "line": thread.line,
+                    "author": c.author,
+                    "createdAt": c.created_at,
+                    "body": c.body.strip(),
                 }
             )
 
     new_pr_comments: list[dict[str, Any]] = []
     all_issue_comment_ids: set[int] = set()
-    pr_comments = (pr.get("comments") or {}).get("nodes") or []
-    for idx, c in enumerate(pr_comments):
-        db_id = c.get("databaseId")
-        if db_id is None:
+    for idx, c in enumerate(pr.comments):
+        if c.database_id is None:
             continue
-        db_id = int(db_id)
-        all_issue_comment_ids.add(db_id)
-        if db_id in seen_issue_comments:
+        all_issue_comment_ids.add(c.database_id)
+        if c.database_id in pr_state.seen_issue_comment_ids:
             continue
-        author = (c.get("author") or {}).get("login")
         if not is_trusted_commenter(c, bot_login):
             continue
-        if not initialized and idx != len(pr_comments) - 1:
+        if not pr_state.initialized and idx != len(pr.comments) - 1:
             continue
         new_pr_comments.append(
             {
-                "databaseId": db_id,
-                "author": author,
-                "createdAt": c.get("createdAt"),
-                "body": (c.get("body") or "").strip(),
+                "databaseId": c.database_id,
+                "author": c.author,
+                "createdAt": c.created_at,
+                "body": c.body.strip(),
             }
         )
 
     actionable_reviews = [
-        r for r in new_reviews if initialized or r["state"] == "CHANGES_REQUESTED"
+        r
+        for r in new_reviews
+        if pr_state.initialized or r["state"] == "CHANGES_REQUESTED"
     ]
     ci_state, failed_checks = summarize_checks(pr)
     approved, approvers = is_approved_by_collaborator(pr, bot_login)
-    merge_state_status = (pr.get("mergeStateStatus") or "").upper()
-    is_draft = bool(pr.get("isDraft"))
-    targets_default = pr.get("baseRefName") == default_branch
+    targets_default = pr.base_ref_name == default_branch
 
     if not snapshot_only:
         feedback_reviews = [
@@ -634,8 +503,12 @@ def evaluate_pr(
                 }
             )
 
-        if ci_state == "FAILURE" and head_oid and head_oid not in reported_ci_shas:
-            reported_ci_shas.add(head_oid)
+        if (
+            ci_state == "FAILURE"
+            and head_oid
+            and head_oid not in pr_state.reported_ci_failure_shas
+        ):
+            pr_state.reported_ci_failure_shas.add(head_oid)
             events.append(
                 {
                     **base_meta,
@@ -646,18 +519,22 @@ def evaluate_pr(
 
         ready_to_merge = (
             targets_default
-            and not is_draft
+            and not pr.is_draft
             and approved
             and unresolved_count == 0
             and ci_state == "SUCCESS"
-            and merge_state_status in MERGEABLE_STATE_STATUSES
+            and pr.merge_state_status in MERGEABLE_STATE_STATUSES
             and not feedback_reviews
             and not new_thread_comments
             and not new_pr_comments
             and not any(r["state"] == "CHANGES_REQUESTED" for r in actionable_reviews)
         )
-        if ready_to_merge and head_oid and head_oid not in reported_merge_shas:
-            reported_merge_shas.add(head_oid)
+        if (
+            ready_to_merge
+            and head_oid
+            and head_oid not in pr_state.reported_merge_ready_shas
+        ):
+            pr_state.reported_merge_ready_shas.add(head_oid)
             events.append(
                 {
                     **base_meta,
@@ -665,22 +542,16 @@ def evaluate_pr(
                     "details": {
                         "approvers": approvers,
                         "ciState": ci_state,
-                        "mergeStateStatus": pr.get("mergeStateStatus"),
+                        "mergeStateStatus": pr.merge_state_status,
                         "unresolvedThreads": unresolved_count,
                     },
                 }
             )
 
-    pr_state["initialized"] = True
-    pr_state["seen_review_ids"] = sorted(seen_reviews | all_review_ids)
-    pr_state["seen_review_comment_ids"] = sorted(
-        seen_review_comments | all_review_comment_ids
-    )
-    pr_state["seen_issue_comment_ids"] = sorted(
-        seen_issue_comments | all_issue_comment_ids
-    )
-    pr_state["reported_ci_failure_shas"] = sorted(reported_ci_shas)
-    pr_state["reported_merge_ready_shas"] = sorted(reported_merge_shas)
+    pr_state.initialized = True
+    pr_state.seen_review_ids.update(all_review_ids)
+    pr_state.seen_review_comment_ids.update(all_review_comment_ids)
+    pr_state.seen_issue_comment_ids.update(all_issue_comment_ids)
     return events
 
 
@@ -712,18 +583,18 @@ def parse_conversation_id(stdout: str) -> str | None:
 
 
 def is_watched_pr(
-    pr: dict[str, Any],
+    pr: PullRequest,
     bot_login: str,
     pr_filter: set[int] | None = None,
 ) -> bool:
-    if bool(pr.get("isCrossRepository")):
+    if pr.is_cross_repository:
         return False
     normalized_bot = normalize_login(bot_login)
     if not normalized_bot:
         return False
     if pr_filter:
-        return int(pr["number"]) in pr_filter
-    author = normalize_login((pr.get("author") or {}).get("login"))
+        return pr.number in pr_filter
+    author = normalize_login(pr.author)
     return bool(author) and author == normalized_bot
 
 
@@ -833,12 +704,12 @@ _agent_api: _AgentApiBackend = _CliAgentApi()
 
 
 def dispatch_to_agentapi(
-    pr_state: dict[str, Any],
+    pr_state: PrState,
     prompt: str,
     *,
     model: str = DEFAULT_MODEL,
 ) -> tuple[str, str | None]:
-    conv_id = pr_state.get("conversation_id")
+    conv_id = pr_state.conversation_id
     if conv_id and _agent_api.send_message(conv_id, prompt, model=model):
         return "send-message", conv_id
 
@@ -846,7 +717,7 @@ def dispatch_to_agentapi(
         _agent_api.new_conversation(prompt, model=model)
     )
     if new_conv_id:
-        pr_state["conversation_id"] = new_conv_id
+        pr_state.conversation_id = new_conv_id
     return "new-conversation", new_conv_id
 
 
@@ -1055,14 +926,14 @@ def run_cycle(
     dispatched = 0
 
     for pr in open_prs:
-        pr_num = int(pr["number"])
+        pr_num = pr.number
         if not is_watched_pr(pr, bot_login, pr_filter):
             continue
         open_numbers.add(pr_num)
         pr_key = str(pr_num)
-        pr_state = get_pr_state(state, pr_key)
+        pr_state = state.prs.setdefault(pr_key, PrState())
         # Mutate a copy so a failed dispatch does not mark events as handled in state.
-        candidate_state = copy.deepcopy(pr_state)
+        candidate_state = pr_state.model_copy(deep=True)
         pr_events = evaluate_pr(
             default_branch=default_branch,
             pr=pr,
@@ -1071,7 +942,7 @@ def run_cycle(
             snapshot_only=snapshot_only,
         )
         if snapshot_only or not pr_events:
-            state["prs"][pr_key] = candidate_state
+            state.prs[pr_key] = candidate_state
             continue
 
         prompt = build_agent_prompt(repo_nwo, workspace, pr_events, bot_login=bot_login)
@@ -1082,7 +953,7 @@ def run_cycle(
                 f"Failed to dispatch PR #{pr_num} ({[e['type'] for e in pr_events]}): {exc}"
             )
             continue
-        state["prs"][pr_key] = candidate_state
+        state.prs[pr_key] = candidate_state
         save_state(state_path, state)
         log(
             f"Dispatched PR #{pr_num} ({[e['type'] for e in pr_events]}) via agentapi {action}"
@@ -1091,13 +962,13 @@ def run_cycle(
         dispatched += 1
 
     # Prune closed/merged PRs from active state so state.json stays small
-    for key in list((state.get("prs") or {}).keys()):
+    for key in list(state.prs.keys()):
         try:
             num = int(key)
         except ValueError:
             continue
         if (not pr_filter or num in pr_filter) and num not in open_numbers:
-            del state["prs"][key]
+            del state.prs[key]
 
     save_state(state_path, state)
     return dispatched

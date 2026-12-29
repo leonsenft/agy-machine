@@ -3,6 +3,9 @@ name = "agy-machine"
 version = "0.1.0"
 description = "End-to-end GitHub PR lifecycle automation for Antigravity."
 requires-python = ">=3.15"
+dependencies = [
+    "pydantic>=2",
+]
 
 [dependency-groups]
 dev = [
