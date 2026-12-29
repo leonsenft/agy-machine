@@ -25,7 +25,7 @@ query($owner: String!, $repo: String!, $cursor: String) {
         headRefOid
         mergeStateStatus
         reviewDecision
-        latestOpinionatedReviews(first: 100) {
+        latestOpinionatedReviews(first: 100, writersOnly: true) {
           nodes {
             state
             author { login }
