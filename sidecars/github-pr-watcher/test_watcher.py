@@ -687,6 +687,24 @@ class WatcherTests(unittest.TestCase):
             watcher.parse_conversation_id(f"Created conversation_id: {uuid}\n"), uuid
         )
 
+    def test_parse_conversation_id_rejects_flag_like_plain_tokens(self) -> None:
+        for bad_stdout in (
+            "--malicious-flag\n",
+            "--ed2ec4c2-990f-4f7f-a88d-a7dff87ec40e\n",
+        ):
+            with self.subTest(stdout=bad_stdout):
+                self.assertIsNone(watcher.parse_conversation_id(bad_stdout))
+
+    def test_parse_conversation_id_rejects_flag_like_json_fields(self) -> None:
+        for bad_payload in (
+            {"id": "-bad"},
+            {"conversation_id": "-ed2ec4c2-990f-4f7f-a88d-a7dff87ec40e"},
+        ):
+            with self.subTest(payload=bad_payload):
+                self.assertIsNone(
+                    watcher.parse_conversation_id(json.dumps(bad_payload))
+                )
+
     def test_dispatch_creates_new_conversation_when_none_recorded(self) -> None:
         uuid1 = "11111111-1111-1111-1111-111111111111"
         self.agent_api.next_ids = [uuid1]
@@ -1157,6 +1175,15 @@ class WatcherTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "state.json"
             state_path.write_text('{"prs": {"14": "invalid"}}', encoding="utf-8")
+            self.assertEqual(watcher.load_state(state_path), StateFile())
+
+    def test_load_state_recovers_from_invalid_conversation_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            state_path.write_text(
+                '{"prs": {"14": {"conversation_id": "--malicious-flag"}}}',
+                encoding="utf-8",
+            )
             self.assertEqual(watcher.load_state(state_path), StateFile())
 
     def test_save_state_writes_sorted_lists_schema(self) -> None:
