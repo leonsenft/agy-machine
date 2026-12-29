@@ -1,5 +1,0 @@
-target-version = "py315"
-
-[lint]
-select = ["E", "F", "W", "B"]
-ignore = ["E501"]

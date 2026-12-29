@@ -123,7 +123,9 @@ class FakeAgentApi:
     ) -> bool:
         return conv_id in self.conversations
 
-    def new_conversation(self, prompt: str, *, model: str = watcher.DEFAULT_MODEL) -> str:
+    def new_conversation(
+        self, prompt: str, *, model: str = watcher.DEFAULT_MODEL
+    ) -> str:
         if any(token in prompt for token in self.fail_new_for_substrings):
             raise RuntimeError("agentapi timeout")
         if self.next_ids:
@@ -180,8 +182,12 @@ class FakeGitHubApi:
 class WatcherTests(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
-        self.github = self.enterContext(patch.object(watcher, "_github_api", FakeGitHubApi()))
-        self.agent_api = self.enterContext(patch.object(watcher, "_agent_api", FakeAgentApi()))
+        self.github = self.enterContext(
+            patch.object(watcher, "_github_api", FakeGitHubApi())
+        )
+        self.agent_api = self.enterContext(
+            patch.object(watcher, "_agent_api", FakeAgentApi())
+        )
 
     def _start_test_webhook_server(
         self,
@@ -351,7 +357,9 @@ class WatcherTests(unittest.TestCase):
             review_decision=None,
             reviews=[make_approved_review()],
         )
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state({"prs": {}}, "14"), "my-agent")
+        events = watcher.evaluate_pr(
+            "main", pr, watcher.get_pr_state({"prs": {}}, "14"), "my-agent"
+        )
         self.assertEqual([e["type"] for e in events], ["READY_TO_MERGE"])
 
     def test_ready_to_merge_blocked_for_stacked_child_pr(self) -> None:
@@ -383,7 +391,9 @@ class WatcherTests(unittest.TestCase):
                 )
             ],
         )
-        self.assertEqual(watcher.is_approved_by_collaborator(pr, "my-agent"), (False, []))
+        self.assertEqual(
+            watcher.is_approved_by_collaborator(pr, "my-agent"), (False, [])
+        )
 
     def test_approval_gate_accepts_collaborator_with_push_access(self) -> None:
         pr = make_pr(
@@ -398,15 +408,21 @@ class WatcherTests(unittest.TestCase):
                 )
             ],
         )
-        self.assertEqual(watcher.is_approved_by_collaborator(pr, "my-agent"), (True, ["octocat"]))
+        self.assertEqual(
+            watcher.is_approved_by_collaborator(pr, "my-agent"), (True, ["octocat"])
+        )
 
-    def test_approval_gate_blocks_when_review_decision_requires_more_reviews(self) -> None:
+    def test_approval_gate_blocks_when_review_decision_requires_more_reviews(
+        self,
+    ) -> None:
         pr = make_pr(
             number=23,
             review_decision="REVIEW_REQUIRED",
             reviews=[make_approved_review(database_id=23)],
         )
-        self.assertEqual(watcher.is_approved_by_collaborator(pr, "my-agent"), (False, ["octocat"]))
+        self.assertEqual(
+            watcher.is_approved_by_collaborator(pr, "my-agent"), (False, ["octocat"])
+        )
 
     def test_approval_gate_clears_dismissed_approval(self) -> None:
         pr = make_pr(
@@ -425,9 +441,13 @@ class WatcherTests(unittest.TestCase):
                 },
             ],
         )
-        self.assertEqual(watcher.is_approved_by_collaborator(pr, "my-agent"), (False, []))
+        self.assertEqual(
+            watcher.is_approved_by_collaborator(pr, "my-agent"), (False, [])
+        )
 
-    def test_approval_gate_honors_opinionated_changes_requested_evicted_from_recent_reviews(self) -> None:
+    def test_approval_gate_honors_opinionated_changes_requested_evicted_from_recent_reviews(
+        self,
+    ) -> None:
         pr = make_pr(
             number=25,
             review_decision=None,
@@ -494,7 +514,9 @@ class WatcherTests(unittest.TestCase):
             ],
         )
         events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
-        self.assertEqual([c["databaseId"] for c in events[0]["details"]["prComments"]], [102])
+        self.assertEqual(
+            [c["databaseId"] for c in events[0]["details"]["prComments"]], [102]
+        )
 
     def test_review_feedback_accepts_collaborator_association(self) -> None:
         pr_state = watcher.get_pr_state({"prs": {}}, "26")
@@ -512,7 +534,9 @@ class WatcherTests(unittest.TestCase):
             ],
         )
         events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
-        self.assertEqual([c["databaseId"] for c in events[0]["details"]["prComments"]], [103])
+        self.assertEqual(
+            [c["databaseId"] for c in events[0]["details"]["prComments"]], [103]
+        )
 
     def test_ci_failure_fires_at_most_once_per_head_sha(self) -> None:
         pr_state = watcher.get_pr_state({"prs": {}}, "14")
@@ -552,11 +576,15 @@ class WatcherTests(unittest.TestCase):
 
     def test_parse_conversation_id_extracts_json_object_field(self) -> None:
         uuid = "ed2ec4c2-990f-4f7f-a88d-a7dff87ec40e"
-        self.assertEqual(watcher.parse_conversation_id(json.dumps({"conversation_id": uuid})), uuid)
+        self.assertEqual(
+            watcher.parse_conversation_id(json.dumps({"conversation_id": uuid})), uuid
+        )
 
     def test_parse_conversation_id_extracts_labeled_uuid_in_log_text(self) -> None:
         uuid = "ed2ec4c2-990f-4f7f-a88d-a7dff87ec40e"
-        self.assertEqual(watcher.parse_conversation_id(f"Created conversation_id: {uuid}\n"), uuid)
+        self.assertEqual(
+            watcher.parse_conversation_id(f"Created conversation_id: {uuid}\n"), uuid
+        )
 
     def test_dispatch_creates_new_conversation_when_none_recorded(self) -> None:
         uuid1 = "11111111-1111-1111-1111-111111111111"
@@ -589,12 +617,16 @@ class WatcherTests(unittest.TestCase):
         payload = b'{"action":"submitted"}'
         secret = "super-secret"
         self.assertTrue(
-            watcher.verify_github_signature(secret, payload, self._sign_payload(secret, payload))
+            watcher.verify_github_signature(
+                secret, payload, self._sign_payload(secret, payload)
+            )
         )
 
     def test_verify_github_signature_rejects_invalid_hmac(self) -> None:
         payload = b'{"action":"submitted"}'
-        self.assertFalse(watcher.verify_github_signature("super-secret", payload, "sha256=deadbeef"))
+        self.assertFalse(
+            watcher.verify_github_signature("super-secret", payload, "sha256=deadbeef")
+        )
         self.assertFalse(watcher.verify_github_signature("super-secret", payload, None))
 
     def test_verify_github_signature_fails_closed_on_empty_secret(self) -> None:
@@ -716,7 +748,9 @@ class WatcherTests(unittest.TestCase):
         )
         self.assertEqual(rc, 2)
 
-    def test_main_fails_fast_when_webhook_port_uses_disabled_placeholder_secret(self) -> None:
+    def test_main_fails_fast_when_webhook_port_uses_disabled_placeholder_secret(
+        self,
+    ) -> None:
         self.enterContext(patch.dict(os.environ, {"GITHUB_WEBHOOK_SECRET": "disabled"}))
         rc = watcher.main(
             [
@@ -796,7 +830,9 @@ class WatcherTests(unittest.TestCase):
         self.assertIn("<untrusted_github_event_payload>", prompt)
         self.assertIn("</untrusted_github_event_payload>", prompt)
 
-    def test_build_agent_prompt_routes_review_feedback_to_review_responder(self) -> None:
+    def test_build_agent_prompt_routes_review_feedback_to_review_responder(
+        self,
+    ) -> None:
         prompt = watcher.build_agent_prompt(
             "octocat/example-repo",
             "/tmp/example-repo",
@@ -868,7 +904,9 @@ class WatcherTests(unittest.TestCase):
         )
         self.assertIn("auth_mode: app-auth-required", prompt)
         self.assertIn("`my-agent[bot]`", prompt)
-        self.assertIn("gh app-auth exec --repo github.com/octocat/example-repo -- gh", prompt)
+        self.assertIn(
+            "gh app-auth exec --repo github.com/octocat/example-repo -- gh", prompt
+        )
 
     def test_is_watched_pr_rejects_cross_repo_forks(self) -> None:
         fork_pr = make_pr(number=30, author="my-agent", is_cross_repo=True)
@@ -884,7 +922,9 @@ class WatcherTests(unittest.TestCase):
     def test_is_watched_pr_rejects_empty_bot_login(self) -> None:
         other_author_pr = make_pr(number=31, author="teammate")
         self.assertFalse(watcher.is_watched_pr(other_author_pr, ""))
-        self.assertFalse(watcher.is_watched_pr(other_author_pr, "[bot]", pr_filter={31}))
+        self.assertFalse(
+            watcher.is_watched_pr(other_author_pr, "[bot]", pr_filter={31})
+        )
 
     def test_is_trusted_commenter_rejects_empty_bot_login(self) -> None:
         owner_comment = {
@@ -917,12 +957,16 @@ class WatcherTests(unittest.TestCase):
                 )
             ],
         )
-        self.assertEqual(watcher.is_approved_by_collaborator(pr, "My-Agent[bot]"), (False, []))
+        self.assertEqual(
+            watcher.is_approved_by_collaborator(pr, "My-Agent[bot]"), (False, [])
+        )
 
     def test_is_watched_pr_honors_explicit_pr_filter(self) -> None:
         other_author_pr = make_pr(number=31, author="teammate")
         bot_pr = make_pr(number=32, author="my-agent[bot]")
-        self.assertTrue(watcher.is_watched_pr(other_author_pr, "my-agent", pr_filter={31}))
+        self.assertTrue(
+            watcher.is_watched_pr(other_author_pr, "my-agent", pr_filter={31})
+        )
         self.assertFalse(watcher.is_watched_pr(bot_pr, "my-agent", pr_filter={31}))
 
     def test_run_cycle_skips_unwatched_prs_by_default(self) -> None:
@@ -1024,13 +1068,21 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual([p["number"] for p in prs], [1, 2])
 
     def test_ready_to_merge_blocked_when_merge_state_behind(self) -> None:
-        pr = make_pr(number=40, reviews=[make_approved_review()], merge_state_status="BEHIND")
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state({"prs": {}}, "40"), "my-agent")
+        pr = make_pr(
+            number=40, reviews=[make_approved_review()], merge_state_status="BEHIND"
+        )
+        events = watcher.evaluate_pr(
+            "main", pr, watcher.get_pr_state({"prs": {}}, "40"), "my-agent"
+        )
         self.assertEqual(events, [])
 
     def test_ready_to_merge_blocked_when_merge_state_missing(self) -> None:
-        pr = make_pr(number=40, reviews=[make_approved_review()], merge_state_status=None)
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state({"prs": {}}, "40"), "my-agent")
+        pr = make_pr(
+            number=40, reviews=[make_approved_review()], merge_state_status=None
+        )
+        events = watcher.evaluate_pr(
+            "main", pr, watcher.get_pr_state({"prs": {}}, "40"), "my-agent"
+        )
         self.assertEqual(events, [])
 
     def test_commented_review_with_body_blocks_ready_to_merge(self) -> None:
@@ -1078,7 +1130,9 @@ class WatcherTests(unittest.TestCase):
                 },
             ],
         )
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state({"prs": {}}, "42"), "my-agent")
+        events = watcher.evaluate_pr(
+            "main", pr, watcher.get_pr_state({"prs": {}}, "42"), "my-agent"
+        )
         self.assertEqual(events, [])
 
     def test_ci_failed_reports_all_failed_checks_when_completed(self) -> None:
@@ -1103,9 +1157,13 @@ class WatcherTests(unittest.TestCase):
                 },
             ],
         )
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state({"prs": {}}, "42"), "my-agent")
+        events = watcher.evaluate_pr(
+            "main", pr, watcher.get_pr_state({"prs": {}}, "42"), "my-agent"
+        )
         self.assertEqual([e["type"] for e in events], ["CI_FAILED"])
-        self.assertEqual([c["name"] for c in events[0]["details"]["failedChecks"]], ["Lint", "Test"])
+        self.assertEqual(
+            [c["name"] for c in events[0]["details"]["failedChecks"]], ["Lint", "Test"]
+        )
 
     def test_issue_comment_not_masked_by_seen_review_comment_id(self) -> None:
         pr_state = watcher.get_pr_state({"prs": {}}, "43")
@@ -1124,7 +1182,9 @@ class WatcherTests(unittest.TestCase):
             ],
         )
         events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
-        self.assertEqual([c["databaseId"] for c in events[0]["details"]["prComments"]], [100])
+        self.assertEqual(
+            [c["databaseId"] for c in events[0]["details"]["prComments"]], [100]
+        )
 
     def test_long_thread_preserves_root_comment_id(self) -> None:
         pr_state = watcher.get_pr_state({"prs": {}}, "44")
@@ -1189,10 +1249,15 @@ class WatcherTests(unittest.TestCase):
 
     def test_should_wake_ignores_in_progress_check_run(self) -> None:
         payload = json.dumps(
-            {"action": "in_progress", "repository": {"full_name": "octocat/example-repo"}}
+            {
+                "action": "in_progress",
+                "repository": {"full_name": "octocat/example-repo"},
+            }
         ).encode()
         self.assertFalse(
-            watcher.should_wake_for_webhook("check_run", payload, target_repo="octocat/example-repo")
+            watcher.should_wake_for_webhook(
+                "check_run", payload, target_repo="octocat/example-repo"
+            )
         )
 
     def test_should_wake_allows_completed_check_run(self) -> None:
@@ -1200,16 +1265,24 @@ class WatcherTests(unittest.TestCase):
             {"action": "completed", "repository": {"full_name": "octocat/example-repo"}}
         ).encode()
         self.assertTrue(
-            watcher.should_wake_for_webhook("check_run", payload, target_repo="octocat/example-repo")
+            watcher.should_wake_for_webhook(
+                "check_run", payload, target_repo="octocat/example-repo"
+            )
         )
 
     def test_should_wake_ignores_non_pr_issue_comment(self) -> None:
         payload = json.dumps({"action": "created", "issue": {"number": 5}}).encode()
-        self.assertFalse(watcher.should_wake_for_webhook("issue_comment", payload, target_repo=""))
+        self.assertFalse(
+            watcher.should_wake_for_webhook("issue_comment", payload, target_repo="")
+        )
 
     def test_should_wake_allows_pr_issue_comment(self) -> None:
-        payload = json.dumps({"action": "created", "issue": {"number": 5, "pull_request": {}}}).encode()
-        self.assertTrue(watcher.should_wake_for_webhook("issue_comment", payload, target_repo=""))
+        payload = json.dumps(
+            {"action": "created", "issue": {"number": 5, "pull_request": {}}}
+        ).encode()
+        self.assertTrue(
+            watcher.should_wake_for_webhook("issue_comment", payload, target_repo="")
+        )
 
     def test_webhook_server_ignores_cross_repo_request(self) -> None:
         secret = "filter-secret"
@@ -1269,17 +1342,23 @@ class WatcherTests(unittest.TestCase):
         pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = None
         self.assertEqual(watcher.summarize_checks(pr), ("NONE", []))
 
-    def test_summarize_checks_returns_pending_when_commit_oid_lags_head_oid(self) -> None:
+    def test_summarize_checks_returns_pending_when_commit_oid_lags_head_oid(
+        self,
+    ) -> None:
         pr = make_pr(head_oid="new_sha", commit_oid="old_sha")
         self.assertEqual(watcher.summarize_checks(pr), ("PENDING", []))
 
-    def test_summarize_checks_honors_rollup_failure_when_contexts_truncated(self) -> None:
+    def test_summarize_checks_honors_rollup_failure_when_contexts_truncated(
+        self,
+    ) -> None:
         pr = make_pr(checks_has_next_page=True, rollup_state="FAILURE")
         st, failed = watcher.summarize_checks(pr)
         self.assertEqual(st, "FAILURE")
         self.assertEqual(len(failed), 1)
 
-    def test_summarize_checks_honors_rollup_pending_when_contexts_truncated(self) -> None:
+    def test_summarize_checks_honors_rollup_pending_when_contexts_truncated(
+        self,
+    ) -> None:
         pr = make_pr(checks_has_next_page=True, rollup_state="PENDING")
         self.assertEqual(watcher.summarize_checks(pr), ("PENDING", []))
 
@@ -1376,7 +1455,9 @@ class WatcherTests(unittest.TestCase):
         )
         pr_state = watcher.get_pr_state({"prs": {}}, "50")
 
-        events = watcher.evaluate_pr("main", pr, pr_state, "my-agent", snapshot_only=True)
+        events = watcher.evaluate_pr(
+            "main", pr, pr_state, "my-agent", snapshot_only=True
+        )
         self.assertEqual(events, [])
         self.assertTrue(pr_state["initialized"])
         self.assertIn(500, pr_state["seen_issue_comment_ids"])
@@ -1407,7 +1488,9 @@ class WatcherTests(unittest.TestCase):
 
         events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
         self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
-        self.assertEqual([c["databaseId"] for c in events[0]["details"]["prComments"]], [501])
+        self.assertEqual(
+            [c["databaseId"] for c in events[0]["details"]["prComments"]], [501]
+        )
 
     def test_draft_pr_blocks_ready_to_merge(self) -> None:
         pr = make_pr(
@@ -1415,7 +1498,9 @@ class WatcherTests(unittest.TestCase):
             is_draft=True,
             reviews=[make_approved_review(database_id=50)],
         )
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state({"prs": {}}, "51"), "my-agent")
+        events = watcher.evaluate_pr(
+            "main", pr, watcher.get_pr_state({"prs": {}}, "51"), "my-agent"
+        )
         self.assertEqual(events, [])
 
     def test_ready_to_merge_allowed_when_merge_state_has_hooks(self) -> None:
@@ -1424,7 +1509,9 @@ class WatcherTests(unittest.TestCase):
             merge_state_status="HAS_HOOKS",
             reviews=[make_approved_review(database_id=50)],
         )
-        events = watcher.evaluate_pr("main", pr, watcher.get_pr_state({"prs": {}}, "52"), "my-agent")
+        events = watcher.evaluate_pr(
+            "main", pr, watcher.get_pr_state({"prs": {}}, "52"), "my-agent"
+        )
         self.assertEqual([e["type"] for e in events], ["READY_TO_MERGE"])
 
     def test_sidecar_json_declares_all_referenced_template_vars(self) -> None:
@@ -1436,7 +1523,9 @@ class WatcherTests(unittest.TestCase):
             data.get("env", {}),
             data.get("agent_permissions", {}),
         ]
-        referenced = set(re.findall(r"\$\{([A-Z0-9_]+)\}", json.dumps(referenced_sections)))
+        referenced = set(
+            re.findall(r"\$\{([A-Z0-9_]+)\}", json.dumps(referenced_sections))
+        )
         self.assertEqual(referenced - declared, set())
 
     def test_sidecar_json_args_parse_with_watcher_cli(self) -> None:
@@ -1455,9 +1544,10 @@ class WatcherTests(unittest.TestCase):
             re.sub(r"\$\{([A-Z0-9_]+)\}", lambda m: sample_values[m.group(1)], token)
             for token in data["args"]
         ]
-        self.assertEqual(argv[0], "watcher.py")
+        self.assertIn("watcher.py", argv)
+        script_idx = argv.index("watcher.py")
         # Fails with SystemExit if sidecar.json passes an unknown flag or invalid type.
-        watcher.parse_args(argv[1:])
+        watcher.parse_args(argv[script_idx + 1 :])
 
 
 if __name__ == "__main__":
