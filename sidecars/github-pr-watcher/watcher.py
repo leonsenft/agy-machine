@@ -1014,6 +1014,7 @@ def run_cycle(
     model: str = DEFAULT_MODEL,
 ) -> int:
     state = load_state(state_path)
+    last_saved = state.model_copy(deep=True)
     default_branch, open_prs = fetch_open_prs(owner, repo, workspace=workspace)
     open_numbers = set()
     dispatched = 0
@@ -1048,6 +1049,7 @@ def run_cycle(
             continue
         state.prs[pr_key] = candidate_state
         save_state(state_path, state)
+        last_saved = state.model_copy(deep=True)
         log(
             f"Dispatched PR #{pr_num} ({[e['type'] for e in pr_events]}) via agentapi {action}"
             + (f" (conv={conv_id})" if conv_id else "")
@@ -1063,7 +1065,8 @@ def run_cycle(
         if (not pr_filter or num in pr_filter) and num not in open_numbers:
             del state.prs[key]
 
-    save_state(state_path, state)
+    if state != last_saved:
+        save_state(state_path, state)
     return dispatched
 
 
