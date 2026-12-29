@@ -1,7 +1,7 @@
 [project]
-name = "agy-machine"
+name = "gravship"
 version = "0.1.0"
-description = "End-to-end GitHub PR lifecycle automation for Antigravity."
+description = "Autonomous agentic SDLC for GitHub: take work from issue handoff and implementation through code review, CI recovery, and merge."
 requires-python = ">=3.15"
 dependencies = [
     "pydantic>=2",
