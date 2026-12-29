@@ -13,10 +13,10 @@ actionable PR event occurs:
   push access, 0 unresolved review threads, and green CI.
 
 Conversation continuity:
-- First event for a PR calls `agentapi new-conversation -- <prompt>` and persists
-  the returned conversation ID in `$ANTIGRAVITY_EXECUTABLE_DATA_DIR/state.json`.
+- First event for a PR calls `agentapi new-conversation --model=<model> -- <prompt>`
+  and persists the returned conversation ID in `$ANTIGRAVITY_EXECUTABLE_DATA_DIR/state.json`.
 - Subsequent events for the same PR call
-  `agentapi send-message --as-user -- <conv_id> <prompt>`
+  `agentapi send-message --as-user --model=<model> -- <conv_id> <prompt>`
   (falling back to `new-conversation` if the conversation was archived/deleted).
 
 Trigger modes:
@@ -161,6 +161,7 @@ DISABLED_WEBHOOK_SECRET_PLACEHOLDERS = {"disabled", "unused", "none"}
 MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
 WEBHOOK_SOCKET_TIMEOUT_SECS = 15.0
 DEFAULT_BRANCH = "main"
+DEFAULT_MODEL = "gemini-pro-orchestrator"
 MAX_OPEN_PR_PAGES = 10
 
 
@@ -691,18 +692,22 @@ def build_agent_prompt(
 def dispatch_to_agentapi(
     pr_state: dict[str, Any],
     prompt: str,
+    *,
+    model: str = DEFAULT_MODEL,
     dry_run: bool = False,
 ) -> tuple[str, str | None]:
     conv_id = pr_state.get("conversation_id")
+    model_val = (model or "").strip()
+    model_args = [f"--model={model_val}"] if model_val else []
     if dry_run:
         action = f"send-message {conv_id}" if conv_id else "new-conversation"
-        log(f"[dry-run] would invoke: agentapi {action}")
+        log(f"[dry-run] would invoke: agentapi {action} (model={model_val or 'default'})")
         print(f"--- DRY RUN agentapi {action} ---\n{prompt}\n", flush=True)
         return action, conv_id
 
     if conv_id:
         proc = subprocess.run(
-            ["agentapi", "send-message", "--as-user", "--", conv_id, prompt],
+            ["agentapi", "send-message", "--as-user", *model_args, "--", conv_id, prompt],
             capture_output=True,
             text=True,
             timeout=60,
@@ -716,7 +721,7 @@ def dispatch_to_agentapi(
         )
 
     proc = subprocess.run(
-        ["agentapi", "new-conversation", "--", prompt],
+        ["agentapi", "new-conversation", *model_args, "--", prompt],
         capture_output=True,
         text=True,
         timeout=60,
@@ -881,6 +886,11 @@ def parse_args() -> argparse.Namespace:
         help="Required GitHub App bot login to watch authored PRs and ignore own comments (with or without [bot])",
     )
     parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"Antigravity model ID or tier for agentapi runs (default: {DEFAULT_MODEL})",
+    )
+    parser.add_argument(
         "--webhook-port",
         type=int,
         default=0,
@@ -908,6 +918,7 @@ def run_cycle(
     pr_filter: set[int],
     snapshot_only: bool,
     dry_run: bool,
+    model: str = DEFAULT_MODEL,
 ) -> int:
     state = load_state(state_path)
     default_branch, open_prs = fetch_open_prs(owner, repo, workspace=workspace)
@@ -936,7 +947,12 @@ def run_cycle(
 
         prompt = build_agent_prompt(repo_nwo, workspace, pr_events, bot_login=bot_login)
         try:
-            action, conv_id = dispatch_to_agentapi(candidate_state, prompt, dry_run=dry_run)
+            action, conv_id = dispatch_to_agentapi(
+                candidate_state,
+                prompt,
+                model=model,
+                dry_run=dry_run,
+            )
         except Exception as exc:
             log(f"Failed to dispatch PR #{pr_num} ({[e['type'] for e in pr_events]}): {exc}")
             continue
@@ -1021,7 +1037,7 @@ def main() -> int:
 
     log(
         f"Started watching {args.repo} as {bot_login}[bot] "
-        f"(interval={args.interval}s, state={state_path})"
+        f"(interval={args.interval}s, model={args.model}, state={state_path})"
     )
 
     backoff = max(args.interval, 5)
@@ -1040,6 +1056,7 @@ def main() -> int:
                     pr_filter=pr_filter,
                     snapshot_only=args.snapshot,
                     dry_run=args.dry_run,
+                    model=args.model,
                 )
                 if args.snapshot:
                     log("Snapshot complete; exiting.")

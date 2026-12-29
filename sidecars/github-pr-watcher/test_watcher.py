@@ -446,6 +446,20 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(action, "send-message")
         self.assertEqual(cid, uuid1)
 
+    def test_dispatch_passes_configured_model_to_agentapi(self) -> None:
+        uuid1 = "11111111-1111-1111-1111-111111111111"
+        pr_state: dict[str, str | None] = {"conversation_id": None}
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> mock.Mock:
+            if "--model=custom-model" not in cmd:
+                return mock.Mock(returncode=2, stdout="", stderr="missing --model")
+            return mock.Mock(returncode=0, stdout=f"{uuid1}\n", stderr="")
+
+        with mock.patch("subprocess.run", side_effect=fake_run):
+            action, cid = watcher.dispatch_to_agentapi(pr_state, "hello", model="custom-model")
+        self.assertEqual(action, "new-conversation")
+        self.assertEqual(cid, uuid1)
+
     def test_webhook_hmac_verification(self) -> None:
         payload = b'{"action":"submitted"}'
         secret = "super-secret"
@@ -976,7 +990,11 @@ class WatcherTests(unittest.TestCase):
         pr2 = self._make_failing_pr(2, "sha2", "Test")
         pr3 = self._make_failing_pr(3, "sha3", "Build")
 
-        def fake_dispatch(pr_state: dict, prompt: str, dry_run: bool = False) -> tuple[str, str | None]:
+        def fake_dispatch(
+            pr_state: dict,
+            prompt: str,
+            **_kwargs: object,
+        ) -> tuple[str, str | None]:
             if "PR #2" in prompt:
                 raise RuntimeError("agentapi timeout")
             cid = "conv-1" if "PR #1" in prompt else "conv-3"
@@ -1003,13 +1021,21 @@ class WatcherTests(unittest.TestCase):
         pr1 = self._make_failing_pr(1, "sha1", "Lint")
         pr2 = self._make_failing_pr(2, "sha2", "Test")
 
-        def fail_pr2(pr_state: dict, prompt: str, dry_run: bool = False) -> tuple[str, str | None]:
+        def fail_pr2(
+            pr_state: dict,
+            prompt: str,
+            **_kwargs: object,
+        ) -> tuple[str, str | None]:
             if "PR #2" in prompt:
                 raise RuntimeError("agentapi timeout")
             pr_state["conversation_id"] = "conv-1"
             return "new-conversation", "conv-1"
 
-        def succeed_dispatch(pr_state: dict, prompt: str, dry_run: bool = False) -> tuple[str, str | None]:
+        def succeed_dispatch(
+            pr_state: dict,
+            _prompt: str,
+            **_kwargs: object,
+        ) -> tuple[str, str | None]:
             pr_state["conversation_id"] = "conv-2"
             return "new-conversation", "conv-2"
 
@@ -1601,7 +1627,14 @@ class WatcherTests(unittest.TestCase):
         ]
         with mock.patch.object(sys, "argv", argv):
             parsed = watcher.parse_args()
-        self.assertIsInstance(parsed, watcher.argparse.Namespace)
+        self.assertEqual(parsed.model, "gemini-pro-orchestrator")
+
+    def test_sidecar_json_omits_workspace_uri_in_file_access_grants(self) -> None:
+        manifest_path = Path(__file__).resolve().parent / "sidecar.json"
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        grants = (data.get("agent_permissions") or {}).get("access_grants") or []
+        self.assertNotIn("read_file(${WORKSPACE})", grants)
+        self.assertNotIn("write_file(${WORKSPACE})", grants)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,8 @@
     "${REPO}",
     "--bot-login",
     "${BOT_LOGIN}",
+    "--model",
+    "${MODEL}",
     "--interval",
     "${POLL_INTERVAL_SECS}",
     "--webhook-port",
@@ -22,7 +24,7 @@
   "arguments": [
     {
       "key": "WORKSPACE",
-      "description": "Local checkout directory of the repository (used by spawned agent conversations).",
+      "description": "Local Jujutsu (.jj) checkout directory of the repository (used by spawned agent conversations; requires jj and gh on PATH).",
       "workspace_arg": {}
     },
     {
@@ -34,23 +36,32 @@
     },
     {
       "key": "BOT_LOGIN",
-      "description": "Required GitHub App bot login whose open PRs are watched and whose own comments are ignored (with or without [bot]).",
+      "description": "Required GitHub App bot login whose open PRs are watched and whose own comments are ignored (requires gh-app-auth configured for REPO).",
       "string_arg": {
         "placeholder": "my-agent"
       }
     },
     {
-      "key": "WEBHOOK_PORT",
-      "description": "Local HTTP port exposed via Cloudflare Named Tunnel (set 0 to disable webhook listener).",
+      "key": "MODEL",
+      "description": "Antigravity model ID or tier used when spawning or continuing PR conversations via agentapi.",
       "string_arg": {
-        "default_value": "8787",
+        "default_value": "gemini-pro-orchestrator",
+        "placeholder": "gemini-pro-orchestrator"
+      }
+    },
+    {
+      "key": "WEBHOOK_PORT",
+      "description": "Local HTTP port for signed GitHub webhooks via Cloudflare Named Tunnel (0 disables webhook listener and uses polling only).",
+      "string_arg": {
+        "default_value": "0",
         "placeholder": "8787"
       }
     },
     {
       "key": "GITHUB_WEBHOOK_SECRET",
-      "description": "Shared HMAC secret configured in your GitHub App Webhook settings when WEBHOOK_PORT > 0 (enter 'disabled' when WEBHOOK_PORT is 0).",
+      "description": "Shared HMAC secret configured in your GitHub App Webhook settings when WEBHOOK_PORT > 0 (leave as 'disabled' when WEBHOOK_PORT is 0).",
       "string_arg": {
+        "default_value": "disabled",
         "placeholder": "openssl rand -hex 32"
       }
     },
@@ -68,10 +79,23 @@
       "${WORKSPACE}"
     ],
     "access_grants": [
-      "read_file(${WORKSPACE})",
-      "write_file(${WORKSPACE})",
-      "command(gh)",
-      "command(jj)"
+      "command(gh app-auth test)",
+      "command(gh app-auth exec)",
+      "command(jj status)",
+      "command(jj st)",
+      "command(jj log)",
+      "command(jj diff)",
+      "command(jj show)",
+      "command(jj git fetch)",
+      "command(jj git push)",
+      "command(jj new)",
+      "command(jj describe)",
+      "command(jj bookmark)",
+      "command(jj rebase)",
+      "command(jj restore)",
+      "command(jj resolve)",
+      "command(regex:gh app-auth (test|exec)( .*)?)",
+      "command(regex:jj (status|st|log|diff|show|git (fetch|push)|new|describe|bookmark|rebase|restore|resolve)( .*)?)"
     ]
   }
 }
