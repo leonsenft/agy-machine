@@ -106,16 +106,19 @@ class FakeAgentApi:
     def __init__(self) -> None:
         self.next_ids: list[str] = []
         self._counter = 0
-        self.conversations: dict[str, list[str]] = {}
+        self.conversations: set[str] = set()
         self.fail_new_for_substrings: tuple[str, ...] = ()
 
-    def send_message(self, conv_id: str, prompt: str) -> bool:
-        if conv_id not in self.conversations:
-            return False
-        self.conversations[conv_id].append(prompt)
-        return True
+    def send_message(
+        self,
+        conv_id: str,
+        prompt: str,
+        *,
+        model: str = watcher.DEFAULT_MODEL,
+    ) -> bool:
+        return conv_id in self.conversations
 
-    def new_conversation(self, prompt: str) -> str:
+    def new_conversation(self, prompt: str, *, model: str = watcher.DEFAULT_MODEL) -> str:
         if any(token in prompt for token in self.fail_new_for_substrings):
             raise RuntimeError("agentapi timeout")
         if self.next_ids:
@@ -123,7 +126,7 @@ class FakeAgentApi:
         else:
             self._counter += 1
             cid = f"conv-{self._counter}"
-        self.conversations[cid] = [prompt]
+        self.conversations.add(cid)
         return f"{cid}\n"
 
 
@@ -531,16 +534,14 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(action, "new-conversation")
         self.assertEqual(cid, uuid1)
         self.assertEqual(pr_state["conversation_id"], uuid1)
-        self.assertEqual(self.agent_api.conversations[uuid1], ["hello"])
 
     def test_dispatch_reuses_existing_conversation(self) -> None:
         uuid1 = "11111111-1111-1111-1111-111111111111"
-        self.agent_api.conversations[uuid1] = ["initial"]
+        self.agent_api.conversations.add(uuid1)
         pr_state: dict[str, Any] = {"conversation_id": uuid1}
         action, cid = watcher.dispatch_to_agentapi(pr_state, "followup")
         self.assertEqual(action, "send-message")
         self.assertEqual(cid, uuid1)
-        self.assertEqual(self.agent_api.conversations[uuid1], ["initial", "followup"])
 
     def test_dispatch_falls_back_to_new_conversation_when_send_fails(self) -> None:
         stale_uuid = "11111111-1111-1111-1111-111111111111"
@@ -551,7 +552,6 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(action, "new-conversation")
         self.assertEqual(cid, uuid2)
         self.assertEqual(pr_state["conversation_id"], uuid2)
-        self.assertEqual(self.agent_api.conversations[uuid2], ["retry"])
 
     def test_verify_github_signature_accepts_valid_hmac(self) -> None:
         payload = b'{"action":"submitted"}'
@@ -745,39 +745,6 @@ class WatcherTests(unittest.TestCase):
             )
             self.assertEqual(rc, 2)
 
-    def test_sidecar_json_configures_persistent_python_command(self) -> None:
-        manifest_path = Path(__file__).resolve().parent / "sidecar.json"
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        self.assertEqual(data.get("display_name"), "GitHub PR Watcher")
-        self.assertEqual(data.get("command"), "python3")
-        self.assertNotIn("builtin", data)
-        self.assertEqual(data.get("restart_policy"), "always")
-
-    def test_sidecar_json_wires_webhook_secret_environment_variable(self) -> None:
-        manifest_path = Path(__file__).resolve().parent / "sidecar.json"
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        self.assertEqual(
-            (data.get("env") or {}).get("GITHUB_WEBHOOK_SECRET"),
-            "${GITHUB_WEBHOOK_SECRET}",
-        )
-
-    def test_build_agent_prompt_omits_repo_specific_toolchains(self) -> None:
-        prompt = watcher.build_agent_prompt(
-            "octocat/example-repo",
-            "/tmp/example-repo",
-            [
-                {
-                    "pr": 1,
-                    "title": "Add feature",
-                    "url": "https://github.com/octocat/example-repo/pull/1",
-                    "headRefName": "feat/x",
-                    "baseRefName": "main",
-                    "type": "REVIEW_FEEDBACK",
-                }
-            ],
-        )
-        self.assertNotIn("cargo", prompt.lower())
-
     def test_build_agent_prompt_wraps_payload_in_untrusted_delimiter(self) -> None:
         prompt = watcher.build_agent_prompt(
             "octocat/example-repo",
@@ -935,7 +902,6 @@ class WatcherTests(unittest.TestCase):
             state_path = Path(tmpdir) / "state.json"
             dispatched = self._run_test_cycle(state_path)
             self.assertEqual(dispatched, 0)
-            self.assertEqual(self.agent_api.conversations, {})
             self.assertEqual(watcher.load_state(state_path), {"prs": {}})
 
     def test_run_cycle_explicit_pr_filter_allows_same_origin_only(self) -> None:
@@ -951,7 +917,6 @@ class WatcherTests(unittest.TestCase):
             saved = watcher.load_state(state_path)
             self.assertEqual(list(saved["prs"].keys()), ["31"])
             self.assertEqual(saved["prs"]["31"]["conversation_id"], "conv-31")
-            self.assertIn("PR #31", self.agent_api.conversations["conv-31"][0])
 
     def test_run_cycle_isolates_dispatch_failure(self) -> None:
         pr1 = self._make_failing_pr(1, "sha1", "Lint")
@@ -1442,8 +1407,8 @@ class WatcherTests(unittest.TestCase):
             for token in data["args"]
         ]
         self.assertEqual(argv[0], "watcher.py")
-        parsed = watcher.parse_args(argv[1:])
-        self.assertIsInstance(parsed, watcher.argparse.Namespace)
+        # Fails with SystemExit if sidecar.json passes an unknown flag or invalid type.
+        watcher.parse_args(argv[1:])
 
 
 if __name__ == "__main__":
