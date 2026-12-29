@@ -13,9 +13,10 @@ actionable PR event occurs:
   push access, 0 unresolved review threads, and green CI.
 
 Conversation continuity:
-- First event for a PR calls `agentapi new-conversation <prompt>` and persists
+- First event for a PR calls `agentapi new-conversation -- <prompt>` and persists
   the returned conversation ID in `$ANTIGRAVITY_EXECUTABLE_DATA_DIR/state.json`.
-- Subsequent events for the same PR call `agentapi send-message <conv_id> <prompt>`
+- Subsequent events for the same PR call
+  `agentapi send-message --as-user -- <conv_id> <prompt>`
   (falling back to `new-conversation` if the conversation was archived/deleted).
 
 Trigger modes:
@@ -701,7 +702,7 @@ def dispatch_to_agentapi(
 
     if conv_id:
         proc = subprocess.run(
-            ["agentapi", "send-message", conv_id, prompt],
+            ["agentapi", "send-message", "--as-user", "--", conv_id, prompt],
             capture_output=True,
             text=True,
             timeout=60,
@@ -715,7 +716,7 @@ def dispatch_to_agentapi(
         )
 
     proc = subprocess.run(
-        ["agentapi", "new-conversation", prompt],
+        ["agentapi", "new-conversation", "--", prompt],
         capture_output=True,
         text=True,
         timeout=60,
