@@ -1,8 +1,8 @@
-# Antigravity Machine
+# Gravship
 
-An autonomous GitHub workflow plugin for **Google Antigravity** (App & CLI) that runs on your existing Antigravity subscription — **0 LLM tokens and 0 chat noise while idle**.
+Autonomous **agentic SDLC** for GitHub in **Google Antigravity** (App & CLI) that runs on your existing Antigravity subscription — **0 LLM tokens and 0 chat noise while idle**.
 
-Built to start with end-to-end **Pull Request lifecycle automation** (watching open PRs, addressing review feedback & CI failures with `fixup!` commits, and stacked-safe squash-merging on approval) and designed to grow into **proactive issue/task automation** through the same GitHub App webhook listener.
+Takes work from **issue handoff and implementation** through **code review, CI recovery, and stacked-safe squash-merging** (addressing feedback and failing checks with `fixup!` commits while watching open PRs silently in the background), and is designed to expand into **proactive issue and task automation**.
 
 ## What's Included
 
@@ -54,18 +54,18 @@ GitHub App Webhook ──► Cloudflare Named Tunnel ──► 127.0.0.1:8787 (w
 Clone the repo and install it with the Antigravity CLI:
 
 ```bash
-git clone https://github.com/leonsenft/agy-machine.git
-agy plugin install ./agy-machine
+git clone https://github.com/leonsenft/gravship.git
+agy plugin install ./gravship
 ```
 
-*(Alternatively, copy or symlink the repository into `~/.gemini/config/plugins/agy-machine`.)*
+*(Alternatively, copy or symlink the repository into `~/.gemini/config/plugins/gravship`.)*
 
 ### 2. Configure & Enable in the Antigravity App
 
 Because the bundled sidecar declares setup arguments and scoped `agent_permissions`, Antigravity installs the plugin in a **Disabled** state until you review and enable it:
 
 1. Open the desktop **Antigravity App** → **Plugins** → **Installed**.
-2. Click **More actions (`⋮`)** on **Antigravity Machine** → **Enable**.
+2. Click **More actions (`⋮`)** on **Gravship** → **Enable**.
 3. Fill in the **Set Up** dialog for **GitHub PR Watcher**:
    - `WORKSPACE`: Select your local Jujutsu (`.jj`) repository checkout folder.
    - `REPO`: Target repository in `owner/repo` format.
