@@ -1147,6 +1147,18 @@ class WatcherTests(unittest.TestCase):
             self.assertNotIn("99", saved.prs)
             self.assertIn("1", saved.prs)
 
+    def test_run_cycle_skips_disk_write_when_idle_state_unchanged(self) -> None:
+        pr1 = make_pr(number=1)
+        self.github.set_prs([pr1])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            run_test_cycle(state_path)
+            old_mtime = state_path.stat().st_mtime - 10.0
+            os.utime(state_path, (old_mtime, old_mtime))
+            run_test_cycle(state_path)
+            self.assertAlmostEqual(state_path.stat().st_mtime, old_mtime, places=1)
+
     def test_load_state_recovers_from_corrupt_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "state.json"
