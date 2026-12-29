@@ -59,7 +59,6 @@ query($owner: String!, $repo: String!, $cursor: String) {
         number
         title
         url
-        state
         isDraft
         isCrossRepository
         author { login }
@@ -68,10 +67,15 @@ query($owner: String!, $repo: String!, $cursor: String) {
         headRefOid
         mergeStateStatus
         reviewDecision
-        updatedAt
+        latestOpinionatedReviews(first: 100) {
+          nodes {
+            state
+            author { login }
+            authorCanPushToRepository
+          }
+        }
         reviews(last: 30) {
           nodes {
-            id
             databaseId
             state
             submittedAt
@@ -83,10 +87,8 @@ query($owner: String!, $repo: String!, $cursor: String) {
         }
         comments(last: 30) {
           nodes {
-            id
             databaseId
             createdAt
-            updatedAt
             author { login }
             authorAssociation
             body
@@ -105,10 +107,8 @@ query($owner: String!, $repo: String!, $cursor: String) {
             }
             comments(last: 30) {
               nodes {
-                id
                 databaseId
                 createdAt
-                updatedAt
                 author { login }
                 authorAssociation
                 body
@@ -122,7 +122,8 @@ query($owner: String!, $repo: String!, $cursor: String) {
               oid
               statusCheckRollup {
                 state
-                contexts(first: 50) {
+                contexts(first: 100) {
+                  pageInfo { hasNextPage }
                   nodes {
                     __typename
                     ... on CheckRun { name status conclusion detailsUrl }
@@ -335,10 +336,18 @@ def summarize_checks(pr: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
     commit_nodes = (pr.get("commits") or {}).get("nodes") or []
     if not commit_nodes:
         return "UNKNOWN", []
-    rollup = (commit_nodes[-1].get("commit") or {}).get("statusCheckRollup")
+    commit = commit_nodes[-1].get("commit") or {}
+    commit_oid = commit.get("oid") or ""
+    head_oid = pr.get("headRefOid") or ""
+    if commit_oid and head_oid and commit_oid != head_oid:
+        return "PENDING", []
+
+    rollup = commit.get("statusCheckRollup")
     if not rollup:
         return "NONE", []
-    contexts = (rollup.get("contexts") or {}).get("nodes") or []
+    contexts_conn = rollup.get("contexts") or {}
+    contexts = contexts_conn.get("nodes") or []
+    has_more_contexts = bool((contexts_conn.get("pageInfo") or {}).get("hasNextPage"))
     failed: list[dict[str, Any]] = []
     pending = False
     cancelled = False
@@ -378,15 +387,30 @@ def summarize_checks(pr: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
                 passed += 1
             else:
                 cancelled = True
+
+    rollup_state = (rollup.get("state") or "").upper()
     if pending:
         return "PENDING", []
     if failed:
         return "FAILURE", failed
     if cancelled:
         return "CANCELLED", []
-    if passed > 0 or (rollup.get("state") or "").upper() == "SUCCESS":
+    if has_more_contexts:
+        if rollup_state in PENDING_STATUS_STATES:
+            return "PENDING", []
+        if rollup_state in FAILING_STATUS_STATES:
+            return "FAILURE", [
+                {
+                    "name": "<additional check outside first 100 contexts>",
+                    "conclusion": rollup_state,
+                    "url": pr.get("url"),
+                }
+            ]
+        if rollup_state != "SUCCESS":
+            return rollup_state or "UNKNOWN", []
+    if passed > 0 or rollup_state == "SUCCESS":
         return "SUCCESS", []
-    return (rollup.get("state") or "UNKNOWN").upper(), []
+    return rollup_state or "UNKNOWN", []
 
 
 def is_trusted_commenter(item: dict[str, Any], bot_login: str) -> bool:
@@ -409,15 +433,14 @@ def is_trusted_commenter(item: dict[str, Any], bot_login: str) -> bool:
     return assoc in TRUSTED_COMMENT_ASSOCIATIONS
 
 
-def is_approved_by_collaborator(
+def _collect_decisive_reviews(
     pr: dict[str, Any],
-    bot_login: str,
-) -> tuple[bool, list[str]]:
-    normalized_bot = normalize_login(bot_login)
-    if not normalized_bot:
-        return False, []
+    normalized_bot: str,
+) -> dict[str, str]:
     latest_decisive: dict[str, str] = {}
-    for rev in (pr.get("reviews") or {}).get("nodes") or []:
+    opinionated = (pr.get("latestOpinionatedReviews") or {}).get("nodes") or []
+    reviews = (pr.get("reviews") or {}).get("nodes") or []
+    for rev in [*opinionated, *reviews]:
         author = normalize_login((rev.get("author") or {}).get("login"))
         if not author or author == normalized_bot:
             continue
@@ -426,6 +449,17 @@ def is_approved_by_collaborator(
         st = (rev.get("state") or "").upper()
         if st in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
             latest_decisive[author] = st
+    return latest_decisive
+
+
+def is_approved_by_collaborator(
+    pr: dict[str, Any],
+    bot_login: str,
+) -> tuple[bool, list[str]]:
+    normalized_bot = normalize_login(bot_login)
+    if not normalized_bot:
+        return False, []
+    latest_decisive = _collect_decisive_reviews(pr, normalized_bot)
 
     approvers = [u for u, st in latest_decisive.items() if st == "APPROVED"]
     has_changes_requested = any(st == "CHANGES_REQUESTED" for st in latest_decisive.values())

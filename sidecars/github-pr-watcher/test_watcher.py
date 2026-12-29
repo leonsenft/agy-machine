@@ -26,22 +26,24 @@ def make_pr(
     base: str = "main",
     head: str = "feat/part-1",
     head_oid: str = "abc123",
+    commit_oid: str | None = None,
     is_draft: bool = False,
     is_cross_repo: bool = False,
     author: str = "my-agent",
     merge_state_status: str | None = "CLEAN",
     review_decision: str | None = None,
+    opinionated_reviews: list[dict[str, Any]] | None = None,
     reviews: list[dict[str, Any]] | None = None,
     comments: list[dict[str, Any]] | None = None,
     threads: list[dict[str, Any]] | None = None,
     checks: list[dict[str, Any]] | None = None,
+    checks_has_next_page: bool = False,
     rollup_state: str = "SUCCESS",
 ) -> dict[str, Any]:
-    return {
+    pr: dict[str, Any] = {
         "number": number,
         "title": "Test PR",
         "url": f"https://github.com/octocat/example-repo/pull/{number}",
-        "state": "OPEN",
         "isDraft": is_draft,
         "isCrossRepository": is_cross_repo,
         "author": {"login": author} if author else None,
@@ -50,7 +52,6 @@ def make_pr(
         "headRefOid": head_oid,
         "mergeStateStatus": merge_state_status,
         "reviewDecision": review_decision,
-        "updatedAt": "2026-12-26T20:00:00Z",
         "reviews": {"nodes": reviews or []},
         "comments": {"nodes": comments or []},
         "reviewThreads": {"nodes": threads or []},
@@ -58,10 +59,11 @@ def make_pr(
             "nodes": [
                 {
                     "commit": {
-                        "oid": head_oid,
+                        "oid": head_oid if commit_oid is None else commit_oid,
                         "statusCheckRollup": {
                             "state": rollup_state,
                             "contexts": {
+                                "pageInfo": {"hasNextPage": checks_has_next_page},
                                 "nodes": checks
                                 if checks is not None
                                 else [
@@ -72,7 +74,7 @@ def make_pr(
                                         "conclusion": "SUCCESS",
                                         "detailsUrl": "https://example.com/ci",
                                     }
-                                ]
+                                ],
                             },
                         },
                     }
@@ -80,6 +82,9 @@ def make_pr(
             ]
         },
     }
+    if opinionated_reviews is not None:
+        pr["latestOpinionatedReviews"] = {"nodes": opinionated_reviews}
+    return pr
 
 
 def make_approved_review(
@@ -421,6 +426,33 @@ class WatcherTests(unittest.TestCase):
             ],
         )
         self.assertEqual(watcher.is_approved_by_collaborator(pr, "my-agent"), (False, []))
+
+    def test_approval_gate_honors_opinionated_changes_requested_evicted_from_recent_reviews(self) -> None:
+        pr = make_pr(
+            number=25,
+            review_decision=None,
+            opinionated_reviews=[
+                {
+                    "state": "CHANGES_REQUESTED",
+                    "author": {"login": "alice"},
+                    "authorCanPushToRepository": True,
+                },
+                {
+                    "state": "APPROVED",
+                    "author": {"login": "bob"},
+                    "authorCanPushToRepository": True,
+                },
+            ],
+            reviews=[
+                make_approved_review(
+                    database_id=99,
+                    login="bob",
+                    association="COLLABORATOR",
+                )
+            ],
+        )
+        approved, _ = watcher.is_approved_by_collaborator(pr, "my-agent")
+        self.assertFalse(approved)
 
     def test_review_feedback_ignores_untrusted_author_associations(self) -> None:
         pr_state = watcher.get_pr_state({"prs": {}}, "26")
@@ -1236,6 +1268,23 @@ class WatcherTests(unittest.TestCase):
         pr = make_pr()
         pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = None
         self.assertEqual(watcher.summarize_checks(pr), ("NONE", []))
+
+    def test_summarize_checks_returns_pending_when_commit_oid_lags_head_oid(self) -> None:
+        pr = make_pr(head_oid="new_sha", commit_oid="old_sha")
+        self.assertEqual(watcher.summarize_checks(pr), ("PENDING", []))
+
+    def test_summarize_checks_honors_rollup_failure_when_contexts_truncated(self) -> None:
+        pr = make_pr(checks_has_next_page=True, rollup_state="FAILURE")
+        st, failed = watcher.summarize_checks(pr)
+        self.assertEqual(st, "FAILURE")
+        self.assertEqual(len(failed), 1)
+
+    def test_summarize_checks_honors_rollup_pending_when_contexts_truncated(self) -> None:
+        pr = make_pr(checks_has_next_page=True, rollup_state="PENDING")
+        self.assertEqual(watcher.summarize_checks(pr), ("PENDING", []))
+
+    def test_open_prs_query_omits_unused_updated_at_field(self) -> None:
+        self.assertNotIn("updatedAt", watcher.OPEN_PRS_QUERY)
 
     def test_summarize_checks_returns_pending_for_pending_status_context(self) -> None:
         pr = make_pr(
