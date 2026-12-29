@@ -13,10 +13,10 @@ actionable PR event occurs:
   push access, 0 unresolved review threads, and green CI.
 
 Conversation continuity:
-- First event for a PR calls `agentapi new-conversation -- <prompt>` and persists
-  the returned conversation ID in `$ANTIGRAVITY_EXECUTABLE_DATA_DIR/state.json`.
+- First event for a PR calls `agentapi new-conversation --model=<model> -- <prompt>`
+  and persists the returned conversation ID in `$ANTIGRAVITY_EXECUTABLE_DATA_DIR/state.json`.
 - Subsequent events for the same PR call
-  `agentapi send-message --as-user -- <conv_id> <prompt>`
+  `agentapi send-message --as-user --model=<model> -- <conv_id> <prompt>`
   (falling back to `new-conversation` if the conversation was archived/deleted).
 
 Trigger modes:
@@ -162,6 +162,7 @@ DISABLED_WEBHOOK_SECRET_PLACEHOLDERS = {"disabled", "unused", "none"}
 MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
 WEBHOOK_SOCKET_TIMEOUT_SECS = 15.0
 DEFAULT_BRANCH = "main"
+DEFAULT_MODEL = "gemini-pro-orchestrator"
 MAX_OPEN_PR_PAGES = 10
 
 
@@ -718,14 +719,16 @@ def build_agent_prompt(
 
 
 class _AgentApiBackend(Protocol):
-    def send_message(self, conv_id: str, prompt: str) -> bool: ...
-    def new_conversation(self, prompt: str) -> str: ...
+    def send_message(self, conv_id: str, prompt: str, *, model: str = DEFAULT_MODEL) -> bool: ...
+    def new_conversation(self, prompt: str, *, model: str = DEFAULT_MODEL) -> str: ...
 
 
 class _CliAgentApi:
-    def send_message(self, conv_id: str, prompt: str) -> bool:
+    def send_message(self, conv_id: str, prompt: str, *, model: str = DEFAULT_MODEL) -> bool:
+        model_val = (model or "").strip()
+        model_args = [f"--model={model_val}"] if model_val else []
         proc = subprocess.run(
-            ["agentapi", "send-message", "--as-user", "--", conv_id, prompt],
+            ["agentapi", "send-message", "--as-user", *model_args, "--", conv_id, prompt],
             capture_output=True,
             text=True,
             timeout=60,
@@ -739,9 +742,11 @@ class _CliAgentApi:
         )
         return False
 
-    def new_conversation(self, prompt: str) -> str:
+    def new_conversation(self, prompt: str, *, model: str = DEFAULT_MODEL) -> str:
+        model_val = (model or "").strip()
+        model_args = [f"--model={model_val}"] if model_val else []
         proc = subprocess.run(
-            ["agentapi", "new-conversation", "--", prompt],
+            ["agentapi", "new-conversation", *model_args, "--", prompt],
             capture_output=True,
             text=True,
             timeout=60,
@@ -761,12 +766,14 @@ _agent_api: _AgentApiBackend = _CliAgentApi()
 def dispatch_to_agentapi(
     pr_state: dict[str, Any],
     prompt: str,
+    *,
+    model: str = DEFAULT_MODEL,
 ) -> tuple[str, str | None]:
     conv_id = pr_state.get("conversation_id")
-    if conv_id and _agent_api.send_message(conv_id, prompt):
+    if conv_id and _agent_api.send_message(conv_id, prompt, model=model):
         return "send-message", conv_id
 
-    new_conv_id = parse_conversation_id(_agent_api.new_conversation(prompt))
+    new_conv_id = parse_conversation_id(_agent_api.new_conversation(prompt, model=model))
     if new_conv_id:
         pr_state["conversation_id"] = new_conv_id
     return "new-conversation", new_conv_id
@@ -920,6 +927,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Required GitHub App bot login to watch authored PRs and ignore own comments (with or without [bot])",
     )
     parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"Antigravity model ID or tier for agentapi runs (default: {DEFAULT_MODEL})",
+    )
+    parser.add_argument(
         "--webhook-port",
         type=int,
         default=0,
@@ -945,6 +957,7 @@ def run_cycle(
     bot_login: str,
     pr_filter: set[int],
     snapshot_only: bool,
+    model: str = DEFAULT_MODEL,
 ) -> int:
     state = load_state(state_path)
     default_branch, open_prs = fetch_open_prs(owner, repo, workspace=workspace)
@@ -973,7 +986,7 @@ def run_cycle(
 
         prompt = build_agent_prompt(repo_nwo, workspace, pr_events, bot_login=bot_login)
         try:
-            action, conv_id = dispatch_to_agentapi(candidate_state, prompt)
+            action, conv_id = dispatch_to_agentapi(candidate_state, prompt, model=model)
         except Exception as exc:
             log(f"Failed to dispatch PR #{pr_num} ({[e['type'] for e in pr_events]}): {exc}")
             continue
@@ -1058,7 +1071,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     log(
         f"Started watching {args.repo} as {bot_login}[bot] "
-        f"(interval={args.interval}s, state={state_path})"
+        f"(interval={args.interval}s, model={args.model}, state={state_path})"
     )
 
     backoff = max(args.interval, 5)
@@ -1076,6 +1089,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     bot_login=bot_login,
                     pr_filter=pr_filter,
                     snapshot_only=args.snapshot,
+                    model=args.model,
                 )
                 if args.snapshot:
                     log("Snapshot complete; exiting.")
