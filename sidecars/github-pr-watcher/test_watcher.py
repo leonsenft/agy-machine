@@ -337,6 +337,121 @@ class WatcherTests(unittest.TestCase):
         )
         self.assertEqual(watcher.evaluate_pr("main", pr, pr_state, "my-agent"), [])
 
+    def test_initial_observation_delivers_commented_review_body_on_new_pr(self) -> None:
+        pr = make_pr(
+            number=55,
+            reviews=[
+                {
+                    "databaseId": 90,
+                    "state": "COMMENTED",
+                    "submittedAt": "2026-12-26T05:00:00Z",
+                    "author": {"login": "octocat"},
+                    "authorAssociation": "OWNER",
+                    "authorCanPushToRepository": True,
+                    "body": "Please rename helper before we merge",
+                }
+            ],
+        )
+        events = watcher.evaluate_pr(
+            "main",
+            pr,
+            PrState(),
+            "my-agent",
+        )
+        self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
+        self.assertEqual(events[0]["details"]["reviews"][0]["databaseId"], 90)
+
+    def test_initial_observation_preserves_trusted_comment_before_untrusted_comment(
+        self,
+    ) -> None:
+        pr = make_pr(
+            number=56,
+            comments=[
+                {
+                    "databaseId": 201,
+                    "author": {"login": "octocat"},
+                    "authorAssociation": "OWNER",
+                    "createdAt": "2026-12-26T05:00:00Z",
+                    "body": "Please fix edge case",
+                },
+                {
+                    "databaseId": 202,
+                    "author": {"login": "stranger"},
+                    "authorAssociation": "NONE",
+                    "createdAt": "2026-12-26T05:01:00Z",
+                    "body": "+1",
+                },
+            ],
+        )
+        events = watcher.evaluate_pr(
+            "main",
+            pr,
+            PrState(),
+            "my-agent",
+        )
+        self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
+        self.assertEqual(
+            [c["databaseId"] for c in events[0]["details"]["prComments"]], [201]
+        )
+
+    def test_initial_observation_delivers_all_unanswered_trusted_pr_comments(
+        self,
+    ) -> None:
+        pr = make_pr(
+            number=57,
+            comments=[
+                {
+                    "databaseId": 210,
+                    "author": {"login": "octocat"},
+                    "authorAssociation": "OWNER",
+                    "createdAt": "2026-12-26T05:00:00Z",
+                    "body": "First note",
+                },
+                {
+                    "databaseId": 211,
+                    "author": {"login": "octocat"},
+                    "authorAssociation": "OWNER",
+                    "createdAt": "2026-12-26T05:02:00Z",
+                    "body": "Second note",
+                },
+            ],
+        )
+        events = watcher.evaluate_pr(
+            "main",
+            pr,
+            PrState(),
+            "my-agent",
+        )
+        self.assertEqual(
+            [c["databaseId"] for c in events[0]["details"]["prComments"]], [210, 211]
+        )
+
+    def test_initial_observation_skips_superseded_changes_requested_review(
+        self,
+    ) -> None:
+        pr = make_pr(
+            number=58,
+            reviews=[
+                {
+                    "databaseId": 300,
+                    "state": "CHANGES_REQUESTED",
+                    "submittedAt": "2026-12-26T04:00:00Z",
+                    "author": {"login": "octocat"},
+                    "authorAssociation": "OWNER",
+                    "authorCanPushToRepository": True,
+                    "body": "Fix typo",
+                },
+                make_approved_review(database_id=301),
+            ],
+        )
+        events = watcher.evaluate_pr(
+            "main",
+            pr,
+            PrState(),
+            "my-agent",
+        )
+        self.assertEqual([e["type"] for e in events], ["READY_TO_MERGE"])
+
     def test_ready_to_merge_fires_when_review_decision_is_null(self) -> None:
         pr = make_pr(
             number=14,
