@@ -40,7 +40,7 @@ GitHub App Webhook ──► Cloudflare Named Tunnel ──► 127.0.0.1:8787 (w
 ## Prerequisites
 
 - **Desktop Antigravity App** (sidecars run in the desktop Antigravity App; skills also work in `agy` CLI).
-- **Python 3.15+** (standard library only — no `pip install` needed).
+- **[`uv`](https://docs.astral.sh/uv/)** on `PATH` (automatically provisions Python 3.15+ for the stdlib-only sidecar — no manual Python install or `pip install` needed).
 - **Jujutsu (`jj`)** initialized in your target repository checkout.
 - **GitHub CLI (`gh`)** authenticated for your target repository.
 - **[`AmadeusITGroup/gh-app-auth`](https://github.com/AmadeusITGroup/gh-app-auth)** configured for a personal GitHub App so unattended runs author commits, PRs, and review replies as `<your-bot>[bot]` (**required** for the background `github-pr-watcher` sidecar; **optional** when running skills interactively in ad-hoc prompts with plain `gh`).
@@ -103,7 +103,14 @@ If you own a domain on Cloudflare, you can receive instant GitHub webhooks witho
 Run the sidecar unit and loopback HTTP webhook tests:
 
 ```bash
-python3 sidecars/github-pr-watcher/test_watcher.py -v
+uv run --locked --no-dev python sidecars/github-pr-watcher/test_watcher.py -v
+```
+
+Lint and check formatting on the sidecar:
+
+```bash
+uv run --locked ruff check sidecars/github-pr-watcher/
+uv run --locked ruff format --check sidecars/github-pr-watcher/
 ```
 
 Validate the Antigravity plugin package locally (requires `agy` CLI):
@@ -116,14 +123,14 @@ agy plugin validate --strict .
 
 - **Seeding an existing repository without replaying old comments:** Before enabling the sidecar on a repository with existing bot-authored open PRs, run a one-time snapshot to mark current reviews and comments as seen (pass `--state-file` if targeting a specific `state.json`):
   ```bash
-  python3 sidecars/github-pr-watcher/watcher.py \
+  uv run --script sidecars/github-pr-watcher/watcher.py \
     --repo owner/repo \
     --bot-login my-agent \
     --snapshot
   ```
 - **Resetting tracked state:** Per-PR conversation IDs and seen event IDs are stored in `$ANTIGRAVITY_EXECUTABLE_DATA_DIR/state.json` (falling back to `~/.gemini/antigravity/sidecar_data/github-pr-watcher/data/state.json` when run standalone). Delete this file to reset tracked PR state.
 - **Repositories without CI workflows:** `READY_TO_MERGE` requires `ci_state == "SUCCESS"`. Repositories with no configured status checks or GitHub Actions workflows report `NONE` and will not auto-trigger merges.
-- **Desktop runtime `PATH`:** The sidecar requires `python3`, `gh`, and `agentapi` (provided by the Antigravity desktop runtime) on the desktop app's `PATH` (spawned agent runs also use `jj`).
+- **Desktop runtime `PATH`:** The sidecar requires `uv`, `gh`, and `agentapi` (provided by the Antigravity desktop runtime) on the desktop app's `PATH` (spawned agent runs also use `jj`).
 
 ## Roadmap
 

@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.15"
+# dependencies = []
+# ///
 """Antigravity Desktop App Sidecar: Silent GitHub PR Lifecycle Watcher.
 
 Runs silently alongside the desktop Antigravity App (0 LLM tokens and 0 chat
@@ -294,7 +298,15 @@ def default_state_file() -> Path:
     data_dir = os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR")
     if data_dir:
         return Path(data_dir) / "state.json"
-    return Path.home() / ".gemini" / "antigravity" / "sidecar_data" / "github-pr-watcher" / "data" / "state.json"
+    return (
+        Path.home()
+        / ".gemini"
+        / "antigravity"
+        / "sidecar_data"
+        / "github-pr-watcher"
+        / "data"
+        / "state.json"
+    )
 
 
 def load_state(path: Path) -> dict[str, Any]:
@@ -306,7 +318,9 @@ def load_state(path: Path) -> dict[str, Any]:
             raise ValueError("expected JSON object with 'prs' mapping")
         return loaded
     except Exception as exc:
-        log(f"WARNING: failed to load state file {path} ({exc}); starting with empty state")
+        log(
+            f"WARNING: failed to load state file {path} ({exc}); starting with empty state"
+        )
         return {"prs": {}}
 
 
@@ -462,9 +476,14 @@ def is_approved_by_collaborator(
     latest_decisive = _collect_decisive_reviews(pr, normalized_bot)
 
     approvers = [u for u, st in latest_decisive.items() if st == "APPROVED"]
-    has_changes_requested = any(st == "CHANGES_REQUESTED" for st in latest_decisive.values())
+    has_changes_requested = any(
+        st == "CHANGES_REQUESTED" for st in latest_decisive.values()
+    )
     review_decision = (pr.get("reviewDecision") or "").upper()
-    if review_decision in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"} or has_changes_requested:
+    if (
+        review_decision in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"}
+        or has_changes_requested
+    ):
         return False, approvers
     return bool(approvers), approvers
 
@@ -654,8 +673,12 @@ def evaluate_pr(
 
     pr_state["initialized"] = True
     pr_state["seen_review_ids"] = sorted(seen_reviews | all_review_ids)
-    pr_state["seen_review_comment_ids"] = sorted(seen_review_comments | all_review_comment_ids)
-    pr_state["seen_issue_comment_ids"] = sorted(seen_issue_comments | all_issue_comment_ids)
+    pr_state["seen_review_comment_ids"] = sorted(
+        seen_review_comments | all_review_comment_ids
+    )
+    pr_state["seen_issue_comment_ids"] = sorted(
+        seen_issue_comments | all_issue_comment_ids
+    )
     pr_state["reported_ci_failure_shas"] = sorted(reported_ci_shas)
     pr_state["reported_merge_ready_shas"] = sorted(reported_merge_shas)
     return events
@@ -753,16 +776,28 @@ def build_agent_prompt(
 
 
 class _AgentApiBackend(Protocol):
-    def send_message(self, conv_id: str, prompt: str, *, model: str = DEFAULT_MODEL) -> bool: ...
+    def send_message(
+        self, conv_id: str, prompt: str, *, model: str = DEFAULT_MODEL
+    ) -> bool: ...
     def new_conversation(self, prompt: str, *, model: str = DEFAULT_MODEL) -> str: ...
 
 
 class _CliAgentApi:
-    def send_message(self, conv_id: str, prompt: str, *, model: str = DEFAULT_MODEL) -> bool:
+    def send_message(
+        self, conv_id: str, prompt: str, *, model: str = DEFAULT_MODEL
+    ) -> bool:
         model_val = (model or "").strip()
         model_args = [f"--model={model_val}"] if model_val else []
         proc = subprocess.run(
-            ["agentapi", "send-message", "--as-user", *model_args, "--", conv_id, prompt],
+            [
+                "agentapi",
+                "send-message",
+                "--as-user",
+                *model_args,
+                "--",
+                conv_id,
+                prompt,
+            ],
             capture_output=True,
             text=True,
             timeout=60,
@@ -807,18 +842,25 @@ def dispatch_to_agentapi(
     if conv_id and _agent_api.send_message(conv_id, prompt, model=model):
         return "send-message", conv_id
 
-    new_conv_id = parse_conversation_id(_agent_api.new_conversation(prompt, model=model))
+    new_conv_id = parse_conversation_id(
+        _agent_api.new_conversation(prompt, model=model)
+    )
     if new_conv_id:
         pr_state["conversation_id"] = new_conv_id
     return "new-conversation", new_conv_id
 
 
-def verify_github_signature(secret: str, payload: bytes, sig_header: str | None) -> bool:
+def verify_github_signature(
+    secret: str, payload: bytes, sig_header: str | None
+) -> bool:
     if not secret:
         return False
     if not sig_header or not sig_header.startswith("sha256="):
         return False
-    expected = "sha256=" + hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    expected = (
+        "sha256="
+        + hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    )
     return hmac.compare_digest(expected, sig_header.strip())
 
 
@@ -843,7 +885,9 @@ def should_wake_for_webhook(
             return not target_repo
 
     if target_repo:
-        repo_full = ((payload.get("repository") or {}).get("full_name") or "").strip().lower()
+        repo_full = (
+            ((payload.get("repository") or {}).get("full_name") or "").strip().lower()
+        )
         if repo_full and repo_full != target_repo.strip().lower():
             return False
 
@@ -867,7 +911,9 @@ def start_webhook_server(
     target_repo: str = "",
 ) -> http.server.ThreadingHTTPServer:
     if not secret or secret.strip().lower() in DISABLED_WEBHOOK_SECRET_PLACEHOLDERS:
-        raise ValueError("GITHUB_WEBHOOK_SECRET must be configured when the webhook server is enabled")
+        raise ValueError(
+            "GITHUB_WEBHOOK_SECRET must be configured when the webhook server is enabled"
+        )
 
     class Handler(http.server.BaseHTTPRequestHandler):
         timeout = WEBHOOK_SOCKET_TIMEOUT_SECS
@@ -943,7 +989,9 @@ def start_webhook_server(
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Antigravity Desktop Sidecar PR Watcher")
+    parser = argparse.ArgumentParser(
+        description="Antigravity Desktop Sidecar PR Watcher"
+    )
     parser.add_argument("--repo", required=True, help="Repository in owner/repo format")
     parser.add_argument("--workspace", default="", help="Workspace path or file:// URI")
     parser.add_argument(
@@ -953,8 +1001,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=[],
         help="Optional explicit PR numbers to watch (same-origin only; bypasses --bot-login author filter)",
     )
-    parser.add_argument("--state-file", type=Path, default=None, help="Override state JSON path")
-    parser.add_argument("--interval", type=int, default=30, help="Poll interval seconds (default: 30)")
+    parser.add_argument(
+        "--state-file", type=Path, default=None, help="Override state JSON path"
+    )
+    parser.add_argument(
+        "--interval", type=int, default=30, help="Poll interval seconds (default: 30)"
+    )
     parser.add_argument(
         "--bot-login",
         default="",
@@ -977,8 +1029,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=WEBHOOK_DEBOUNCE_SECS,
         help=f"Seconds to coalesce burst webhook deliveries before polling (default: {WEBHOOK_DEBOUNCE_SECS})",
     )
-    parser.add_argument("--once", action="store_true", help="Run a single poll cycle and exit")
-    parser.add_argument("--snapshot", action="store_true", help="Seed state file without dispatching")
+    parser.add_argument(
+        "--once", action="store_true", help="Run a single poll cycle and exit"
+    )
+    parser.add_argument(
+        "--snapshot", action="store_true", help="Seed state file without dispatching"
+    )
     return parser.parse_args(list(argv) if argv is not None else None)
 
 
@@ -1022,7 +1078,9 @@ def run_cycle(
         try:
             action, conv_id = dispatch_to_agentapi(candidate_state, prompt, model=model)
         except Exception as exc:
-            log(f"Failed to dispatch PR #{pr_num} ({[e['type'] for e in pr_events]}): {exc}")
+            log(
+                f"Failed to dispatch PR #{pr_num} ({[e['type'] for e in pr_events]}): {exc}"
+            )
             continue
         state["prs"][pr_key] = candidate_state
         save_state(state_path, state)

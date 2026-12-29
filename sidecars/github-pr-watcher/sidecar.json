@@ -1,8 +1,10 @@
 {
   "display_name": "GitHub PR Watcher",
   "description": "Silently watches open GitHub PRs and wakes an Antigravity agent via agentapi only when review feedback, CI failures, or merge-ready approvals arrive.",
-  "command": "python3",
+  "command": "uv",
   "args": [
+    "run",
+    "--script",
     "watcher.py",
     "--repo",
     "${REPO}",
