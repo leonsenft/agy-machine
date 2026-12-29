@@ -159,10 +159,15 @@ class FakeAgentApi:
     """In-memory fake for the external agentapi CLI boundary."""
 
     def __init__(self) -> None:
+        self.available = True
         self.next_ids: list[str] = []
         self._counter = 0
         self.conversations: set[str] = set()
         self.fail_new_for_substrings: tuple[str, ...] = ()
+
+    def check_available(self) -> None:
+        if not self.available:
+            raise RuntimeError("Missing 'agentapi' on PATH.")
 
     def send_message(
         self,
@@ -233,6 +238,19 @@ class FakeGitHubApi:
         return self._pages[cursor]
 
 
+class FakeJjApi:
+    """In-memory fake for the external jj CLI boundary."""
+
+    def __init__(self) -> None:
+        self.available = True
+
+    def check_available(self) -> None:
+        if not self.available:
+            raise RuntimeError(
+                "Missing required dependency 'jj' (Jujutsu VCS) on PATH."
+            )
+
+
 class WatcherTests(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
@@ -242,6 +260,7 @@ class WatcherTests(unittest.TestCase):
         self.agent_api = self.enterContext(
             patch.object(watcher, "_agent_api", FakeAgentApi())
         )
+        self.jj_api = self.enterContext(patch.object(watcher, "_jj_api", FakeJjApi()))
 
     def _expect_single_event[
         E: (ReviewFeedbackEvent, CiFailedEvent, ReadyToMergeEvent)
@@ -998,6 +1017,110 @@ class WatcherTests(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc, 2)
+
+    def test_main_fails_fast_when_workspace_lacks_jj_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rc = watcher.main(
+                [
+                    "--repo",
+                    "octocat/example-repo",
+                    "--bot-login",
+                    "my-agent",
+                    "--webhook-port",
+                    "0",
+                    "--workspace",
+                    tmpdir,
+                    "--once",
+                ]
+            )
+            self.assertEqual(rc, 2)
+
+    def test_main_fails_fast_when_agentapi_unavailable(self) -> None:
+        self.agent_api.available = False
+        rc = watcher.main(
+            [
+                "--repo",
+                "octocat/example-repo",
+                "--bot-login",
+                "my-agent",
+                "--webhook-port",
+                "0",
+                "--once",
+            ]
+        )
+        self.assertEqual(rc, 2)
+
+    def test_main_fails_fast_when_jj_unavailable(self) -> None:
+        self.jj_api.available = False
+        rc = watcher.main(
+            [
+                "--repo",
+                "octocat/example-repo",
+                "--bot-login",
+                "my-agent",
+                "--webhook-port",
+                "0",
+                "--once",
+            ]
+        )
+        self.assertEqual(rc, 2)
+
+    def test_main_fails_fast_on_invalid_repo_format(self) -> None:
+        for bad_repo in (
+            "../evil",
+            "owner/..",
+            "owner/repo/extra",
+            "octocat/example-repo\n",
+        ):
+            with self.subTest(repo=bad_repo):
+                rc = watcher.main(
+                    [
+                        "--repo",
+                        bad_repo,
+                        "--bot-login",
+                        "my-agent",
+                        "--webhook-port",
+                        "0",
+                    ]
+                )
+                self.assertEqual(rc, 2)
+
+    def test_main_succeeds_when_runtime_prerequisites_satisfied(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            workspace_dir = Path(tmpdir) / "workspace"
+            (workspace_dir / ".jj").mkdir(parents=True)
+            state_path = Path(tmpdir) / "state.json"
+            rc = watcher.main(
+                [
+                    "--repo",
+                    "octocat/example-repo",
+                    "--bot-login",
+                    "my-agent",
+                    "--webhook-port",
+                    "0",
+                    "--workspace",
+                    str(workspace_dir),
+                    "--state-file",
+                    str(state_path),
+                    "--once",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+    def test_main_fails_fast_on_out_of_range_webhook_port(self) -> None:
+        for bad_port in ("-1", "70000"):
+            with self.subTest(port=bad_port):
+                rc = watcher.main(
+                    [
+                        "--repo",
+                        "octocat/example-repo",
+                        "--bot-login",
+                        "my-agent",
+                        "--webhook-port",
+                        bad_port,
+                    ]
+                )
+                self.assertEqual(rc, 2)
 
     def test_build_agent_prompt_wraps_payload_in_untrusted_delimiter(self) -> None:
         prompt = watcher.build_agent_prompt(
