@@ -376,6 +376,187 @@ def is_approved_by_collaborator(
     return bool(approvers), approvers
 
 
+def _has_bot_reply_after(
+    comments: Sequence[Comment],
+    index: int,
+    normalized_bot: str,
+) -> bool:
+    if not normalized_bot:
+        return False
+    return any(
+        normalize_login(later.author) == normalized_bot
+        for later in comments[index + 1 :]
+    )
+
+
+def _collect_feedback_reviews(
+    pr: PullRequest,
+    seen_review_ids: set[int],
+    normalized_bot: str,
+    initialized: bool,
+) -> tuple[list[dict[str, Any]], set[int]]:
+    """Collect unseen trusted reviews that carry actionable feedback.
+
+    On the first poll of a PR (`initialized=False`), `CHANGES_REQUESTED` reviews
+    that the same author has since superseded (e.g. by approving or dismissing)
+    are skipped.
+    """
+    latest_decisive = (
+        {} if initialized else _collect_decisive_reviews(pr, normalized_bot)
+    )
+    feedback_reviews: list[dict[str, Any]] = []
+    all_review_ids: set[int] = set()
+
+    for rev in pr.reviews:
+        if rev.database_id is None:
+            continue
+        all_review_ids.add(rev.database_id)
+        if rev.database_id in seen_review_ids or not is_trusted_commenter(
+            rev, normalized_bot
+        ):
+            continue
+
+        body = rev.body.strip()
+        if rev.state != "CHANGES_REQUESTED" and not body:
+            continue
+        if not initialized and rev.state == "CHANGES_REQUESTED":
+            author_latest = latest_decisive.get(
+                normalize_login(rev.author), "CHANGES_REQUESTED"
+            )
+            if author_latest != "CHANGES_REQUESTED":
+                continue
+
+        feedback_reviews.append(
+            {
+                "databaseId": rev.database_id,
+                "author": rev.author,
+                "state": rev.state,
+                "submittedAt": rev.submitted_at,
+                "body": body,
+            }
+        )
+    return feedback_reviews, all_review_ids
+
+
+def _collect_thread_comments(
+    pr: PullRequest,
+    seen_comment_ids: set[int],
+    normalized_bot: str,
+    initialized: bool,
+) -> tuple[list[dict[str, Any]], int, set[int]]:
+    """Collect unseen trusted inline review-thread comments and count unresolved threads.
+
+    On the first poll (`initialized=False`), comments in resolved threads or
+    comments already followed by a bot reply are skipped.
+    """
+    new_comments: list[dict[str, Any]] = []
+    unresolved_count = 0
+    all_comment_ids: set[int] = set()
+
+    for thread in pr.review_threads:
+        if not thread.is_resolved:
+            unresolved_count += 1
+        root_db_id = (
+            thread.root_comments[0]
+            if thread.root_comments
+            else (thread.comments[0].database_id if thread.comments else None)
+        )
+        for idx, comment in enumerate(thread.comments):
+            if comment.database_id is None:
+                continue
+            all_comment_ids.add(comment.database_id)
+            if comment.database_id in seen_comment_ids or not is_trusted_commenter(
+                comment, normalized_bot
+            ):
+                continue
+            if not initialized and (
+                thread.is_resolved
+                or _has_bot_reply_after(thread.comments, idx, normalized_bot)
+            ):
+                continue
+
+            new_comments.append(
+                {
+                    "threadId": thread.id,
+                    "rootCommentId": root_db_id,
+                    "databaseId": comment.database_id,
+                    "path": thread.path,
+                    "line": thread.line,
+                    "author": comment.author,
+                    "createdAt": comment.created_at,
+                    "body": comment.body.strip(),
+                }
+            )
+    return new_comments, unresolved_count, all_comment_ids
+
+
+def _collect_pr_comments(
+    pr: PullRequest,
+    seen_comment_ids: set[int],
+    normalized_bot: str,
+    initialized: bool,
+) -> tuple[list[dict[str, Any]], set[int]]:
+    """Collect unseen trusted top-level PR comments.
+
+    On the first poll (`initialized=False`), comments already followed by a bot
+    reply are skipped.
+    """
+    new_comments: list[dict[str, Any]] = []
+    all_comment_ids: set[int] = set()
+
+    for idx, comment in enumerate(pr.comments):
+        if comment.database_id is None:
+            continue
+        all_comment_ids.add(comment.database_id)
+        if comment.database_id in seen_comment_ids or not is_trusted_commenter(
+            comment, normalized_bot
+        ):
+            continue
+        if not initialized and _has_bot_reply_after(pr.comments, idx, normalized_bot):
+            continue
+
+        new_comments.append(
+            {
+                "databaseId": comment.database_id,
+                "author": comment.author,
+                "createdAt": comment.created_at,
+                "body": comment.body.strip(),
+            }
+        )
+    return new_comments, all_comment_ids
+
+
+def _pr_event_meta(pr: PullRequest) -> dict[str, Any]:
+    return {
+        "pr": pr.number,
+        "title": pr.title,
+        "url": pr.url,
+        "baseRefName": pr.base_ref_name,
+        "headRefName": pr.head_ref_name,
+        "headRefOid": pr.head_ref_oid,
+    }
+
+
+def _is_ready_to_merge(
+    default_branch: str,
+    pr: PullRequest,
+    *,
+    approved: bool,
+    ci_state: str,
+    unresolved_count: int,
+    has_new_feedback: bool,
+) -> bool:
+    return (
+        pr.base_ref_name == default_branch
+        and not pr.is_draft
+        and approved
+        and unresolved_count == 0
+        and ci_state == "SUCCESS"
+        and pr.merge_state_status in MERGEABLE_STATE_STATUSES
+        and not has_new_feedback
+    )
+
+
 def evaluate_pr(
     default_branch: str,
     pr: PullRequest,
@@ -383,126 +564,42 @@ def evaluate_pr(
     bot_login: str,
     snapshot_only: bool = False,
 ) -> list[dict[str, Any]]:
+    normalized_bot = normalize_login(bot_login)
+    initialized = pr_state.initialized
+
+    feedback_reviews, all_review_ids = _collect_feedback_reviews(
+        pr, pr_state.seen_review_ids, normalized_bot, initialized
+    )
+    thread_comments, unresolved_count, all_review_comment_ids = (
+        _collect_thread_comments(
+            pr, pr_state.seen_review_comment_ids, normalized_bot, initialized
+        )
+    )
+    pr_comments, all_issue_comment_ids = _collect_pr_comments(
+        pr, pr_state.seen_issue_comment_ids, normalized_bot, initialized
+    )
+
     events: list[dict[str, Any]] = []
-    head_oid = pr.head_ref_oid
-    base_meta = {
-        "pr": pr.number,
-        "title": pr.title,
-        "url": pr.url,
-        "baseRefName": pr.base_ref_name,
-        "headRefName": pr.head_ref_name,
-        "headRefOid": head_oid,
-    }
-
-    new_reviews: list[dict[str, Any]] = []
-    all_review_ids: set[int] = set()
-    for rev in pr.reviews:
-        if rev.database_id is None:
-            continue
-        all_review_ids.add(rev.database_id)
-        if rev.database_id in pr_state.seen_review_ids:
-            continue
-        body = rev.body.strip()
-        if is_trusted_commenter(rev, bot_login) and (
-            rev.state in {"CHANGES_REQUESTED", "APPROVED"} or bool(body)
-        ):
-            new_reviews.append(
-                {
-                    "databaseId": rev.database_id,
-                    "author": rev.author,
-                    "state": rev.state,
-                    "submittedAt": rev.submitted_at,
-                    "body": body,
-                }
-            )
-
-    new_thread_comments: list[dict[str, Any]] = []
-    unresolved_count = 0
-    all_review_comment_ids: set[int] = set()
-    for thread in pr.review_threads:
-        if not thread.is_resolved:
-            unresolved_count += 1
-        t_comments = thread.comments
-        root_db_id = (
-            thread.root_comments[0]
-            if thread.root_comments
-            else (t_comments[0].database_id if t_comments else None)
-        )
-        for idx, c in enumerate(t_comments):
-            if c.database_id is None:
-                continue
-            all_review_comment_ids.add(c.database_id)
-            if c.database_id in pr_state.seen_review_comment_ids:
-                continue
-            if not is_trusted_commenter(c, bot_login):
-                continue
-            if not pr_state.initialized and (
-                thread.is_resolved or idx != len(t_comments) - 1
-            ):
-                continue
-            new_thread_comments.append(
-                {
-                    "threadId": thread.id,
-                    "rootCommentId": root_db_id,
-                    "databaseId": c.database_id,
-                    "path": thread.path,
-                    "line": thread.line,
-                    "author": c.author,
-                    "createdAt": c.created_at,
-                    "body": c.body.strip(),
-                }
-            )
-
-    new_pr_comments: list[dict[str, Any]] = []
-    all_issue_comment_ids: set[int] = set()
-    for idx, c in enumerate(pr.comments):
-        if c.database_id is None:
-            continue
-        all_issue_comment_ids.add(c.database_id)
-        if c.database_id in pr_state.seen_issue_comment_ids:
-            continue
-        if not is_trusted_commenter(c, bot_login):
-            continue
-        if not pr_state.initialized and idx != len(pr.comments) - 1:
-            continue
-        new_pr_comments.append(
-            {
-                "databaseId": c.database_id,
-                "author": c.author,
-                "createdAt": c.created_at,
-                "body": c.body.strip(),
-            }
-        )
-
-    actionable_reviews = [
-        r
-        for r in new_reviews
-        if pr_state.initialized or r["state"] == "CHANGES_REQUESTED"
-    ]
-    ci_state, failed_checks = summarize_checks(pr)
-    approved, approvers = is_approved_by_collaborator(pr, bot_login)
-    targets_default = pr.base_ref_name == default_branch
-
     if not snapshot_only:
-        feedback_reviews = [
-            r
-            for r in actionable_reviews
-            if r["state"] == "CHANGES_REQUESTED" or bool(r["body"])
-        ]
-        if feedback_reviews or new_thread_comments or new_pr_comments:
+        base_meta = _pr_event_meta(pr)
+        head_oid = pr.head_ref_oid
+        has_new_feedback = bool(feedback_reviews or thread_comments or pr_comments)
+
+        if has_new_feedback:
             events.append(
                 {
                     **base_meta,
                     "type": "REVIEW_FEEDBACK",
                     "details": {
                         "reviews": feedback_reviews,
-                        "threadComments": new_thread_comments,
-                        "prComments": new_pr_comments,
+                        "threadComments": thread_comments,
+                        "prComments": pr_comments,
                         "unresolvedThreads": unresolved_count,
                     },
                 }
             )
 
+        ci_state, failed_checks = summarize_checks(pr)
         if (
             ci_state == "FAILURE"
             and head_oid
@@ -517,22 +614,18 @@ def evaluate_pr(
                 }
             )
 
-        ready_to_merge = (
-            targets_default
-            and not pr.is_draft
-            and approved
-            and unresolved_count == 0
-            and ci_state == "SUCCESS"
-            and pr.merge_state_status in MERGEABLE_STATE_STATUSES
-            and not feedback_reviews
-            and not new_thread_comments
-            and not new_pr_comments
-            and not any(r["state"] == "CHANGES_REQUESTED" for r in actionable_reviews)
-        )
+        approved, approvers = is_approved_by_collaborator(pr, normalized_bot)
         if (
-            ready_to_merge
-            and head_oid
+            head_oid
             and head_oid not in pr_state.reported_merge_ready_shas
+            and _is_ready_to_merge(
+                default_branch,
+                pr,
+                approved=approved,
+                ci_state=ci_state,
+                unresolved_count=unresolved_count,
+                has_new_feedback=has_new_feedback,
+            )
         ):
             pr_state.reported_merge_ready_shas.add(head_oid)
             events.append(
