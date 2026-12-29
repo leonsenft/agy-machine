@@ -51,7 +51,7 @@
     },
     {
       "key": "WEBHOOK_PORT",
-      "description": "Local HTTP port for signed GitHub webhooks via Cloudflare Named Tunnel (0 disables webhook listener and uses polling only).",
+      "description": "Local HTTP port for signed GitHub webhooks (0 disables webhook listener and uses polling only).",
       "string_arg": {
         "default_value": "0",
         "placeholder": "8787"

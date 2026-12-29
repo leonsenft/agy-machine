@@ -17,7 +17,7 @@ Takes work from **issue handoff and implementation** through **code review, CI r
 ## Architecture
 
 ```text
-GitHub App Webhook ──► Cloudflare Named Tunnel ──► 127.0.0.1:8787 (watcher.py)
+GitHub App Webhook ───► HTTPS Tunnel / Proxy ────► 127.0.0.1:8787 (watcher.py)
    (optional)                                             │
                               (5-min safety-net poll) ◄───┘
                                                           │
@@ -45,7 +45,7 @@ GitHub App Webhook ──► Cloudflare Named Tunnel ──► 127.0.0.1:8787 (w
 - **Jujutsu (`jj`)** (`winget install jj-vcs.jj` on Windows; `brew install jj` on macOS) initialized in your target repository checkout (`jj git init --colocate`).
 - **Native GitHub CLI (`gh`)** (`winget install GitHub.cli` on Windows; `brew install gh` on macOS) authenticated for your target repository.
 - **[`AmadeusITGroup/gh-app-auth`](https://github.com/AmadeusITGroup/gh-app-auth)** (`gh extension install AmadeusITGroup/gh-app-auth` and `gh app-auth gitconfig --sync`) configured for a personal GitHub App so unattended runs author commits, PRs, and review replies as `<your-bot>[bot]` (**required** for the background `github-pr-watcher` sidecar; **optional** when running skills interactively in ad-hoc prompts with plain `gh`).
-- *(Optional, for instant push)* **`cloudflared`** with a free Cloudflare Named Tunnel on a domain you own.
+- *(Optional, for instant push)* An HTTPS tunnel or reverse proxy forwarding to `127.0.0.1:<WEBHOOK_PORT>` (e.g., Cloudflare Tunnel, Tailscale Funnel, ngrok, or `gh webhook forward`).
 
 ## Quick Start
 
@@ -71,7 +71,7 @@ Because the bundled sidecar declares setup arguments and scoped `agent_permissio
    - `REPO`: Target repository in `owner/repo` format.
    - `BOT_LOGIN`: Required GitHub App bot login (e.g., `my-agent` — `[bot]` suffix is normalized automatically). The sidecar only watches PRs authored by this bot and ignores the bot's own comments to prevent self-trigger loops.
    - `MODEL`: Antigravity model ID or tier used for `agentapi` PR conversations (default `gemini-pro-orchestrator`).
-   - `WEBHOOK_PORT`: Local HTTP port for signed GitHub webhooks (default `0` for zero-infra polling; set `8787` when exposing webhooks via Cloudflare Named Tunnel).
+   - `WEBHOOK_PORT`: Local HTTP port for signed GitHub webhooks (default `0` for zero-infra polling; set e.g. `8787` when forwarding webhooks via an HTTPS tunnel or reverse proxy).
    - `GITHUB_WEBHOOK_SECRET`: Shared HMAC secret (e.g. `openssl rand -hex 32`) matching your GitHub App Webhook secret when `WEBHOOK_PORT > 0` (leave at default `disabled` when `WEBHOOK_PORT` is `0`).
    - `POLL_INTERVAL_SECS`: Safety-net GraphQL poll interval in seconds (default `300`).
 4. Review the scoped **Agent Permissions** (`workspace_uris` limited to `${WORKSPACE}`, plus least-privilege `gh app-auth` and `jj` subcommand grants for POSIX and Windows PowerShell) and click **Enable**.
@@ -80,26 +80,30 @@ Because the bundled sidecar declares setup arguments and scoped `agent_permissio
 
 Antigravity stores your argument values privately in `~/.gemini/config/config.json` — no secrets are ever stored in this repository.
 
-### 3. Optional: Instant Push Webhooks via Cloudflare Named Tunnel
+### 3. Optional: Instant Push Webhooks
 
-If you own a domain on Cloudflare, you can receive instant GitHub webhooks without opening router ports or paying for hosting (Cloudflare Zero Trust Named Tunnels store their ingress rules in Cloudflare's cloud):
+When `WEBHOOK_PORT > 0`, `watcher.py` listens on `http://127.0.0.1:<WEBHOOK_PORT>` for standard HMAC-signed GitHub webhooks (`X-Hub-Signature-256`). Any HTTPS tunnel or local reverse proxy that forwards requests to that loopback port (preserving the raw request body and `Content-Length` header) can be used — for example, Cloudflare Tunnel, Tailscale Funnel, ngrok, or `gh webhook forward`:
 
 1. Set `WEBHOOK_PORT` to `8787` and `GITHUB_WEBHOOK_SECRET` to a random HMAC secret (`openssl rand -hex 32`) in the sidecar setup.
-2. In **Cloudflare Zero Trust Dashboard** → **Networks** → **Tunnels** → **Create a tunnel** → **Cloudflared**.
-3. Add a **Public Hostname** route:
-   - Hostname: `gh-webhooks.<your-domain>`
-   - Service: `http://127.0.0.1:8787`
-4. Install `cloudflared` on your desktop and register the tunnel connector using the single token command shown by Cloudflare (e.g., `cloudflared service install <TOKEN>`).
-5. In your **GitHub App Settings** → **Webhook**:
+2. Forward a public HTTPS endpoint to `http://127.0.0.1:8787`.
+3. In your **GitHub App Settings** → **Webhook**:
    - Enable **Active**
-   - **Webhook URL**: `https://gh-webhooks.<your-domain>/`
+   - **Webhook URL**: `https://<your-webhook-host>/`
    - **Secret**: Same secret entered in `GITHUB_WEBHOOK_SECRET`
    - Subscribe to events: `Pull request`, `Pull request review`, `Pull request review comment`, `Pull request review thread`, `Issue comment`, `Check suite`, `Check run`, `Workflow run`
-6. Verify end-to-end reachability:
+4. Verify end-to-end reachability:
    ```bash
-   curl -fsS https://gh-webhooks.<your-domain>/health
+   curl -fsS https://<your-webhook-host>/health
    # {"status":"ok"}
    ```
+
+#### Example: Cloudflare Named Tunnel
+
+If you own a domain on Cloudflare, you can forward webhooks without opening router ports using a free Cloudflare Named Tunnel:
+
+1. In **Cloudflare Zero Trust Dashboard** → **Networks** → **Tunnels** → **Create a tunnel** → **Cloudflared**.
+2. Add a **Public Hostname** route pointing `gh-webhooks.<your-domain>` to `http://127.0.0.1:8787`.
+3. Install `cloudflared` on your desktop and register the tunnel connector using the token command shown by Cloudflare (e.g., `cloudflared service install <TOKEN>`), then set your GitHub App **Webhook URL** to `https://gh-webhooks.<your-domain>/`.
 
 ## Local Validation & Testing
 
