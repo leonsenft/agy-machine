@@ -40,7 +40,7 @@ GitHub App Webhook ──► Cloudflare Named Tunnel ──► 127.0.0.1:8787 (w
 ## Prerequisites
 
 - **Desktop Antigravity App** (sidecars run in the desktop Antigravity App; skills also work in `agy` CLI).
-- **Python 3.10+** (standard library only — no `pip install` needed).
+- **Python 3.15+** (standard library only — no `pip install` needed).
 - **Jujutsu (`jj`)** initialized in your target repository checkout.
 - **GitHub CLI (`gh`)** authenticated for your target repository.
 - **[`AmadeusITGroup/gh-app-auth`](https://github.com/AmadeusITGroup/gh-app-auth)** configured for a personal GitHub App so unattended runs author commits, PRs, and review replies as `<your-bot>[bot]` (**required** for the background `github-pr-watcher` sidecar; **optional** when running skills interactively in ad-hoc prompts with plain `gh`).
@@ -104,16 +104,6 @@ Run the sidecar unit and loopback HTTP webhook tests:
 
 ```bash
 python3 sidecars/github-pr-watcher/test_watcher.py -v
-```
-
-Run a safe read-only dry run against a real repository without calling `agentapi`:
-
-```bash
-python3 sidecars/github-pr-watcher/watcher.py \
-  --repo owner/repo \
-  --bot-login my-agent \
-  --state-file /tmp/pr-watcher-test.json \
-  --once --dry-run
 ```
 
 Validate the Antigravity plugin package locally (requires `agy` CLI):

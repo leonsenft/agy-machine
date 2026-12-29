@@ -45,8 +45,9 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 OPEN_PRS_QUERY = """
 query($owner: String!, $repo: String!, $cursor: String) {
@@ -190,49 +191,57 @@ def normalize_workspace_path(raw: str | None) -> str:
     return raw
 
 
-def has_gh_app_auth(repo_nwo: str) -> bool:
-    if not repo_nwo or not shutil.which("gh"):
-        return False
-    try:
-        proc = subprocess.run(
-            ["gh", "app-auth", "test", "--repo", f"github.com/{repo_nwo}"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        return proc.returncode == 0
-    except Exception:
-        return False
+class _GitHubBackend(Protocol):
+    def has_app_auth(self, repo_nwo: str) -> bool: ...
+    def fetch_open_prs_page(
+        self,
+        owner: str,
+        repo: str,
+        cursor: str | None,
+        workspace: str = "",
+    ) -> dict[str, Any]: ...
 
 
-def fetch_open_prs(
-    owner: str,
-    repo: str,
-    workspace: str = "",
-) -> tuple[str, list[dict[str, Any]]]:
-    base_cmd = [
-        "gh",
-        "app-auth",
-        "exec",
-        "--repo",
-        f"github.com/{owner}/{repo}",
-        "--",
-        "gh",
-        "api",
-        "graphql",
-        "-f",
-        f"query={OPEN_PRS_QUERY}",
-        "-f",
-        f"owner={owner}",
-        "-f",
-        f"repo={repo}",
-    ]
-    default_branch: str | None = None
-    all_prs: list[dict[str, Any]] = []
-    cursor: str | None = None
+class _CliGitHubApi:
+    def has_app_auth(self, repo_nwo: str) -> bool:
+        if not repo_nwo or not shutil.which("gh"):
+            return False
+        try:
+            proc = subprocess.run(
+                ["gh", "app-auth", "test", "--repo", f"github.com/{repo_nwo}"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            return proc.returncode == 0
+        except Exception:
+            return False
 
-    for _ in range(MAX_OPEN_PR_PAGES):
+    def fetch_open_prs_page(
+        self,
+        owner: str,
+        repo: str,
+        cursor: str | None,
+        workspace: str = "",
+    ) -> dict[str, Any]:
+        base_cmd = [
+            "gh",
+            "app-auth",
+            "exec",
+            "--repo",
+            f"github.com/{owner}/{repo}",
+            "--",
+            "gh",
+            "api",
+            "graphql",
+            "-f",
+            f"query={OPEN_PRS_QUERY}",
+            "-f",
+            f"owner={owner}",
+            "-f",
+            f"repo={repo}",
+        ]
         cmd = [*base_cmd, "-f", f"cursor={cursor}"] if cursor else base_cmd
         proc = subprocess.run(
             cmd,
@@ -247,7 +256,27 @@ def fetch_open_prs(
                 f"gh api graphql failed (exit {proc.returncode}): "
                 f"{proc.stderr.strip() or proc.stdout.strip()}"
             )
-        repo_data = json.loads(proc.stdout)["data"]["repository"]
+        return json.loads(proc.stdout)["data"]["repository"]
+
+
+_github_api: _GitHubBackend = _CliGitHubApi()
+
+
+def has_gh_app_auth(repo_nwo: str) -> bool:
+    return _github_api.has_app_auth(repo_nwo)
+
+
+def fetch_open_prs(
+    owner: str,
+    repo: str,
+    workspace: str = "",
+) -> tuple[str, list[dict[str, Any]]]:
+    default_branch: str | None = None
+    all_prs: list[dict[str, Any]] = []
+    cursor: str | None = None
+
+    for _ in range(MAX_OPEN_PR_PAGES):
+        repo_data = _github_api.fetch_open_prs_page(owner, repo, cursor, workspace)
         if default_branch is None:
             default_branch = (repo_data.get("defaultBranchRef") or {}).get("name")
         pr_conn = repo_data.get("pullRequests") or {}
@@ -688,19 +717,13 @@ def build_agent_prompt(
     return "\n".join(ln for ln in lines if ln is not None)
 
 
-def dispatch_to_agentapi(
-    pr_state: dict[str, Any],
-    prompt: str,
-    dry_run: bool = False,
-) -> tuple[str, str | None]:
-    conv_id = pr_state.get("conversation_id")
-    if dry_run:
-        action = f"send-message {conv_id}" if conv_id else "new-conversation"
-        log(f"[dry-run] would invoke: agentapi {action}")
-        print(f"--- DRY RUN agentapi {action} ---\n{prompt}\n", flush=True)
-        return action, conv_id
+class _AgentApiBackend(Protocol):
+    def send_message(self, conv_id: str, prompt: str) -> bool: ...
+    def new_conversation(self, prompt: str) -> str: ...
 
-    if conv_id:
+
+class _CliAgentApi:
+    def send_message(self, conv_id: str, prompt: str) -> bool:
         proc = subprocess.run(
             ["agentapi", "send-message", "--as-user", "--", conv_id, prompt],
             capture_output=True,
@@ -709,25 +732,41 @@ def dispatch_to_agentapi(
             check=False,
         )
         if proc.returncode == 0:
-            return "send-message", conv_id
+            return True
         log(
             f"agentapi send-message {conv_id} failed (exit {proc.returncode}: {proc.stderr.strip()}); "
             "falling back to new-conversation"
         )
+        return False
 
-    proc = subprocess.run(
-        ["agentapi", "new-conversation", "--", prompt],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"agentapi new-conversation failed (exit {proc.returncode}): "
-            f"{proc.stderr.strip() or proc.stdout.strip()}"
+    def new_conversation(self, prompt: str) -> str:
+        proc = subprocess.run(
+            ["agentapi", "new-conversation", "--", prompt],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
         )
-    new_conv_id = parse_conversation_id(proc.stdout)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"agentapi new-conversation failed (exit {proc.returncode}): "
+                f"{proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        return proc.stdout
+
+
+_agent_api: _AgentApiBackend = _CliAgentApi()
+
+
+def dispatch_to_agentapi(
+    pr_state: dict[str, Any],
+    prompt: str,
+) -> tuple[str, str | None]:
+    conv_id = pr_state.get("conversation_id")
+    if conv_id and _agent_api.send_message(conv_id, prompt):
+        return "send-message", conv_id
+
+    new_conv_id = parse_conversation_id(_agent_api.new_conversation(prompt))
     if new_conv_id:
         pr_state["conversation_id"] = new_conv_id
     return "new-conversation", new_conv_id
@@ -862,7 +901,7 @@ def start_webhook_server(
     return server
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Antigravity Desktop Sidecar PR Watcher")
     parser.add_argument("--repo", required=True, help="Repository in owner/repo format")
     parser.add_argument("--workspace", default="", help="Workspace path or file:// URI")
@@ -894,8 +933,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--once", action="store_true", help="Run a single poll cycle and exit")
     parser.add_argument("--snapshot", action="store_true", help="Seed state file without dispatching")
-    parser.add_argument("--dry-run", action="store_true", help="Print agentapi prompts without calling agentapi")
-    return parser.parse_args()
+    return parser.parse_args(list(argv) if argv is not None else None)
 
 
 def run_cycle(
@@ -907,7 +945,6 @@ def run_cycle(
     bot_login: str,
     pr_filter: set[int],
     snapshot_only: bool,
-    dry_run: bool,
 ) -> int:
     state = load_state(state_path)
     default_branch, open_prs = fetch_open_prs(owner, repo, workspace=workspace)
@@ -936,7 +973,7 @@ def run_cycle(
 
         prompt = build_agent_prompt(repo_nwo, workspace, pr_events, bot_login=bot_login)
         try:
-            action, conv_id = dispatch_to_agentapi(candidate_state, prompt, dry_run=dry_run)
+            action, conv_id = dispatch_to_agentapi(candidate_state, prompt)
         except Exception as exc:
             log(f"Failed to dispatch PR #{pr_num} ({[e['type'] for e in pr_events]}): {exc}")
             continue
@@ -961,8 +998,8 @@ def run_cycle(
     return dispatched
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
     if "/" not in args.repo:
         log(f"Invalid --repo '{args.repo}': expected owner/repo")
         return 2
@@ -1039,7 +1076,6 @@ def main() -> int:
                     bot_login=bot_login,
                     pr_filter=pr_filter,
                     snapshot_only=args.snapshot,
-                    dry_run=args.dry_run,
                 )
                 if args.snapshot:
                     log("Snapshot complete; exiting.")

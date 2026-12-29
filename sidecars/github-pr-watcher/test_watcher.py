@@ -9,7 +9,6 @@ import http.client
 import json
 import os
 import re
-import sys
 import tempfile
 import threading
 import unittest
@@ -17,7 +16,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
-from unittest import mock
+from unittest.mock import patch
 
 import watcher
 
@@ -101,7 +100,81 @@ def make_approved_review(
     }
 
 
+class FakeAgentApi:
+    """In-memory fake for the external agentapi CLI boundary."""
+
+    def __init__(self) -> None:
+        self.next_ids: list[str] = []
+        self._counter = 0
+        self.conversations: dict[str, list[str]] = {}
+        self.fail_new_for_substrings: tuple[str, ...] = ()
+
+    def send_message(self, conv_id: str, prompt: str) -> bool:
+        if conv_id not in self.conversations:
+            return False
+        self.conversations[conv_id].append(prompt)
+        return True
+
+    def new_conversation(self, prompt: str) -> str:
+        if any(token in prompt for token in self.fail_new_for_substrings):
+            raise RuntimeError("agentapi timeout")
+        if self.next_ids:
+            cid = self.next_ids.pop(0)
+        else:
+            self._counter += 1
+            cid = f"conv-{self._counter}"
+        self.conversations[cid] = [prompt]
+        return f"{cid}\n"
+
+
+class FakeGitHubApi:
+    """In-memory fake for the external gh CLI boundary."""
+
+    def __init__(self) -> None:
+        self._pages: dict[str | None, dict[str, Any]] = {}
+        self.app_auth = True
+        self.set_prs([])
+
+    def set_prs(
+        self,
+        prs: list[dict[str, Any]],
+        *,
+        page_size: int | None = None,
+    ) -> None:
+        size = max(page_size or max(len(prs), 1), 1)
+        chunks = [prs[i : i + size] for i in range(0, len(prs), size)] or [[]]
+        self._pages = {}
+        for idx, nodes in enumerate(chunks):
+            cursor_in = None if idx == 0 else f"CUR{idx}"
+            has_next = idx + 1 < len(chunks)
+            end_cursor = f"CUR{idx + 1}" if has_next else None
+            self._pages[cursor_in] = {
+                "defaultBranchRef": {"name": "main"},
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": has_next, "endCursor": end_cursor},
+                    "nodes": nodes,
+                },
+            }
+
+    def has_app_auth(self, _repo_nwo: str) -> bool:
+        return self.app_auth
+
+    def fetch_open_prs_page(
+        self,
+        _owner: str,
+        _repo: str,
+        cursor: str | None,
+        _workspace: str = "",
+    ) -> dict[str, Any]:
+        return self._pages[cursor]
+
+
 class WatcherTests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.github = self.enterContext(patch.object(watcher, "_github_api", FakeGitHubApi()))
+        self.agent_api = self.enterContext(patch.object(watcher, "_agent_api", FakeAgentApi()))
+
     def _start_test_webhook_server(
         self,
         *,
@@ -166,7 +239,6 @@ class WatcherTests(unittest.TestCase):
             bot_login="my-agent",
             pr_filter=pr_filter or set(),
             snapshot_only=False,
-            dry_run=False,
         )
 
     def test_initial_thread_stays_silent_when_bot_replied_last(self) -> None:
@@ -453,42 +525,33 @@ class WatcherTests(unittest.TestCase):
 
     def test_dispatch_creates_new_conversation_when_none_recorded(self) -> None:
         uuid1 = "11111111-1111-1111-1111-111111111111"
+        self.agent_api.next_ids = [uuid1]
         pr_state: dict[str, Any] = {"conversation_id": None}
-        with mock.patch(
-            "subprocess.run",
-            return_value=mock.Mock(returncode=0, stdout=f"{uuid1}\n", stderr=""),
-        ):
-            action, cid = watcher.dispatch_to_agentapi(pr_state, "hello")
+        action, cid = watcher.dispatch_to_agentapi(pr_state, "hello")
         self.assertEqual(action, "new-conversation")
         self.assertEqual(cid, uuid1)
         self.assertEqual(pr_state["conversation_id"], uuid1)
+        self.assertEqual(self.agent_api.conversations[uuid1], ["hello"])
 
     def test_dispatch_reuses_existing_conversation(self) -> None:
         uuid1 = "11111111-1111-1111-1111-111111111111"
+        self.agent_api.conversations[uuid1] = ["initial"]
         pr_state: dict[str, Any] = {"conversation_id": uuid1}
-        with mock.patch(
-            "subprocess.run",
-            return_value=mock.Mock(returncode=0, stdout="", stderr=""),
-        ):
-            action, cid = watcher.dispatch_to_agentapi(pr_state, "followup")
+        action, cid = watcher.dispatch_to_agentapi(pr_state, "followup")
         self.assertEqual(action, "send-message")
         self.assertEqual(cid, uuid1)
+        self.assertEqual(self.agent_api.conversations[uuid1], ["initial", "followup"])
 
     def test_dispatch_falls_back_to_new_conversation_when_send_fails(self) -> None:
-        uuid1 = "11111111-1111-1111-1111-111111111111"
+        stale_uuid = "11111111-1111-1111-1111-111111111111"
         uuid2 = "22222222-2222-2222-2222-222222222222"
-        pr_state: dict[str, Any] = {"conversation_id": uuid1}
-        with mock.patch(
-            "subprocess.run",
-            side_effect=[
-                mock.Mock(returncode=1, stdout="", stderr="not found"),
-                mock.Mock(returncode=0, stdout=json.dumps({"id": uuid2}), stderr=""),
-            ],
-        ):
-            action, cid = watcher.dispatch_to_agentapi(pr_state, "retry")
+        self.agent_api.next_ids = [uuid2]
+        pr_state: dict[str, Any] = {"conversation_id": stale_uuid}
+        action, cid = watcher.dispatch_to_agentapi(pr_state, "retry")
         self.assertEqual(action, "new-conversation")
         self.assertEqual(cid, uuid2)
         self.assertEqual(pr_state["conversation_id"], uuid2)
+        self.assertEqual(self.agent_api.conversations[uuid2], ["retry"])
 
     def test_verify_github_signature_accepts_valid_hmac(self) -> None:
         payload = b'{"action":"submitted"}'
@@ -608,89 +671,68 @@ class WatcherTests(unittest.TestCase):
         self.assertFalse(wake.is_set())
 
     def test_main_fails_fast_when_webhook_port_set_without_secret(self) -> None:
-        with (
-            mock.patch.object(
-                sys,
-                "argv",
-                [
-                    "watcher.py",
-                    "--repo",
-                    "octocat/example-repo",
-                    "--bot-login",
-                    "my-agent",
-                    "--webhook-port",
-                    "8787",
-                ],
-            ),
-            mock.patch.dict(os.environ, {"GITHUB_WEBHOOK_SECRET": ""}, clear=False),
-        ):
-            self.assertEqual(watcher.main(), 2)
+        self.enterContext(patch.dict(os.environ, {"GITHUB_WEBHOOK_SECRET": ""}))
+        rc = watcher.main(
+            [
+                "--repo",
+                "octocat/example-repo",
+                "--bot-login",
+                "my-agent",
+                "--webhook-port",
+                "8787",
+            ]
+        )
+        self.assertEqual(rc, 2)
 
     def test_main_fails_fast_when_webhook_port_uses_disabled_placeholder_secret(self) -> None:
-        with (
-            mock.patch.object(
-                sys,
-                "argv",
-                [
-                    "watcher.py",
-                    "--repo",
-                    "octocat/example-repo",
-                    "--bot-login",
-                    "my-agent",
-                    "--webhook-port",
-                    "8787",
-                ],
-            ),
-            mock.patch.dict(os.environ, {"GITHUB_WEBHOOK_SECRET": "disabled"}, clear=False),
-        ):
-            self.assertEqual(watcher.main(), 2)
+        self.enterContext(patch.dict(os.environ, {"GITHUB_WEBHOOK_SECRET": "disabled"}))
+        rc = watcher.main(
+            [
+                "--repo",
+                "octocat/example-repo",
+                "--bot-login",
+                "my-agent",
+                "--webhook-port",
+                "8787",
+            ]
+        )
+        self.assertEqual(rc, 2)
 
     def test_main_fails_fast_when_bot_login_missing(self) -> None:
         for bad_login in ("", "   ", "[bot]"):
             with self.subTest(bot_login=bad_login):
-                with mock.patch.object(
-                    sys,
-                    "argv",
+                rc = watcher.main(
                     [
-                        "watcher.py",
                         "--repo",
                         "octocat/example-repo",
                         "--bot-login",
                         bad_login,
                         "--webhook-port",
                         "0",
-                    ],
-                ):
-                    self.assertEqual(watcher.main(), 2)
+                    ]
+                )
+                self.assertEqual(rc, 2)
 
     def test_main_fails_fast_when_gh_app_auth_unavailable(self) -> None:
-        with (
-            mock.patch.object(
-                sys,
-                "argv",
-                [
-                    "watcher.py",
-                    "--repo",
-                    "octocat/example-repo",
-                    "--bot-login",
-                    "my-agent",
-                    "--webhook-port",
-                    "0",
-                    "--once",
-                ],
-            ),
-            mock.patch.object(watcher, "has_gh_app_auth", return_value=False),
-        ):
-            self.assertEqual(watcher.main(), 2)
+        self.github.app_auth = False
+        rc = watcher.main(
+            [
+                "--repo",
+                "octocat/example-repo",
+                "--bot-login",
+                "my-agent",
+                "--webhook-port",
+                "0",
+                "--once",
+            ]
+        )
+        self.assertEqual(rc, 2)
 
     def test_main_fails_fast_when_workspace_does_not_exist(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             missing = str(Path(tmpdir) / "does-not-exist")
-            with mock.patch.object(
-                sys,
-                "argv",
+            rc = watcher.main(
                 [
-                    "watcher.py",
                     "--repo",
                     "octocat/example-repo",
                     "--bot-login",
@@ -699,9 +741,9 @@ class WatcherTests(unittest.TestCase):
                     "0",
                     "--workspace",
                     missing,
-                ],
-            ):
-                self.assertEqual(watcher.main(), 2)
+                ]
+            )
+            self.assertEqual(rc, 2)
 
     def test_sidecar_json_configures_persistent_python_command(self) -> None:
         manifest_path = Path(__file__).resolve().parent / "sidecar.json"
@@ -887,61 +929,41 @@ class WatcherTests(unittest.TestCase):
     def test_run_cycle_skips_unwatched_prs_by_default(self) -> None:
         fork_pr = self._make_failing_pr(30, "sha_fork_fail", "CI", is_cross_repo=True)
         other_pr = self._make_failing_pr(31, "sha_other_fail", "CI", author="teammate")
+        self.github.set_prs([fork_pr, other_pr])
 
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "state.json"
-            with mock.patch.object(watcher, "fetch_open_prs", return_value=("main", [fork_pr, other_pr])):
-                dispatched = self._run_test_cycle(state_path)
+            dispatched = self._run_test_cycle(state_path)
             self.assertEqual(dispatched, 0)
+            self.assertEqual(self.agent_api.conversations, {})
             self.assertEqual(watcher.load_state(state_path), {"prs": {}})
 
     def test_run_cycle_explicit_pr_filter_allows_same_origin_only(self) -> None:
         fork_pr = self._make_failing_pr(30, "sha_fork_fail", "CI", is_cross_repo=True)
         other_pr = self._make_failing_pr(31, "sha_other_fail", "CI", author="teammate")
-
-        def fake_dispatch(
-            pr_state: dict[str, Any],
-            _prompt: str,
-            **_kwargs: object,
-        ) -> tuple[str, str | None]:
-            pr_state["conversation_id"] = "conv-31"
-            return "new-conversation", "conv-31"
+        self.github.set_prs([fork_pr, other_pr])
+        self.agent_api.next_ids = ["conv-31"]
 
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "state.json"
-            with (
-                mock.patch.object(watcher, "fetch_open_prs", return_value=("main", [fork_pr, other_pr])),
-                mock.patch.object(watcher, "dispatch_to_agentapi", side_effect=fake_dispatch),
-            ):
-                dispatched = self._run_test_cycle(state_path, pr_filter={30, 31})
+            dispatched = self._run_test_cycle(state_path, pr_filter={30, 31})
             self.assertEqual(dispatched, 1)
             saved = watcher.load_state(state_path)
             self.assertEqual(list(saved["prs"].keys()), ["31"])
             self.assertEqual(saved["prs"]["31"]["conversation_id"], "conv-31")
+            self.assertIn("PR #31", self.agent_api.conversations["conv-31"][0])
 
     def test_run_cycle_isolates_dispatch_failure(self) -> None:
         pr1 = self._make_failing_pr(1, "sha1", "Lint")
         pr2 = self._make_failing_pr(2, "sha2", "Test")
         pr3 = self._make_failing_pr(3, "sha3", "Build")
-
-        def fake_dispatch(
-            pr_state: dict[str, Any],
-            prompt: str,
-            **_kwargs: object,
-        ) -> tuple[str, str | None]:
-            if "PR #2" in prompt:
-                raise RuntimeError("agentapi timeout")
-            cid = "conv-1" if "PR #1" in prompt else "conv-3"
-            pr_state["conversation_id"] = cid
-            return "new-conversation", cid
+        self.github.set_prs([pr1, pr2, pr3])
+        self.agent_api.next_ids = ["conv-1", "conv-3"]
+        self.agent_api.fail_new_for_substrings = ("PR #2",)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "state.json"
-            with (
-                mock.patch.object(watcher, "fetch_open_prs", return_value=("main", [pr1, pr2, pr3])),
-                mock.patch.object(watcher, "dispatch_to_agentapi", side_effect=fake_dispatch),
-            ):
-                dispatched = self._run_test_cycle(state_path)
+            dispatched = self._run_test_cycle(state_path)
 
             self.assertEqual(dispatched, 2)
             saved = watcher.load_state(state_path)
@@ -955,38 +977,16 @@ class WatcherTests(unittest.TestCase):
     def test_run_cycle_retries_failed_pr_on_next_cycle(self) -> None:
         pr1 = self._make_failing_pr(1, "sha1", "Lint")
         pr2 = self._make_failing_pr(2, "sha2", "Test")
-
-        def fail_pr2(
-            pr_state: dict[str, Any],
-            prompt: str,
-            **_kwargs: object,
-        ) -> tuple[str, str | None]:
-            if "PR #2" in prompt:
-                raise RuntimeError("agentapi timeout")
-            pr_state["conversation_id"] = "conv-1"
-            return "new-conversation", "conv-1"
-
-        def succeed_dispatch(
-            pr_state: dict[str, Any],
-            _prompt: str,
-            **_kwargs: object,
-        ) -> tuple[str, str | None]:
-            pr_state["conversation_id"] = "conv-2"
-            return "new-conversation", "conv-2"
+        self.github.set_prs([pr1, pr2])
+        self.agent_api.next_ids = ["conv-1", "conv-2"]
+        self.agent_api.fail_new_for_substrings = ("PR #2",)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "state.json"
-            with (
-                mock.patch.object(watcher, "fetch_open_prs", return_value=("main", [pr1, pr2])),
-                mock.patch.object(watcher, "dispatch_to_agentapi", side_effect=fail_pr2),
-            ):
-                self._run_test_cycle(state_path)
+            self._run_test_cycle(state_path)
 
-            with (
-                mock.patch.object(watcher, "fetch_open_prs", return_value=("main", [pr1, pr2])),
-                mock.patch.object(watcher, "dispatch_to_agentapi", side_effect=succeed_dispatch),
-            ):
-                dispatched = self._run_test_cycle(state_path)
+            self.agent_api.fail_new_for_substrings = ()
+            dispatched = self._run_test_cycle(state_path)
 
             self.assertEqual(dispatched, 1)
             saved = watcher.load_state(state_path)
@@ -996,12 +996,12 @@ class WatcherTests(unittest.TestCase):
 
     def test_run_cycle_prunes_closed_prs_from_state(self) -> None:
         pr1 = make_pr(number=1)
+        self.github.set_prs([pr1])
 
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "state.json"
             watcher.save_state(state_path, {"prs": {"99": {"initialized": True}}})
-            with mock.patch.object(watcher, "fetch_open_prs", return_value=("main", [pr1])):
-                self._run_test_cycle(state_path)
+            self._run_test_cycle(state_path)
 
             saved = watcher.load_state(state_path)
             self.assertNotIn("99", saved["prs"])
@@ -1020,39 +1020,8 @@ class WatcherTests(unittest.TestCase):
             self.assertEqual(watcher.load_state(state_path), {"prs": {}})
 
     def test_fetch_open_prs_paginates_across_pages(self) -> None:
-        page1 = json.dumps(
-            {
-                "data": {
-                    "repository": {
-                        "defaultBranchRef": {"name": "main"},
-                        "pullRequests": {
-                            "pageInfo": {"hasNextPage": True, "endCursor": "CUR1"},
-                            "nodes": [{"number": 1}],
-                        },
-                    }
-                }
-            }
-        )
-        page2 = json.dumps(
-            {
-                "data": {
-                    "repository": {
-                        "defaultBranchRef": {"name": "main"},
-                        "pullRequests": {
-                            "pageInfo": {"hasNextPage": False, "endCursor": "CUR2"},
-                            "nodes": [{"number": 2}],
-                        },
-                    }
-                }
-            }
-        )
-
-        def fake_gh(cmd: list[str], **_kwargs: object) -> mock.Mock:
-            stdout = page2 if "cursor=CUR1" in cmd else page1
-            return mock.Mock(returncode=0, stdout=stdout, stderr="")
-
-        with mock.patch("subprocess.run", side_effect=fake_gh):
-            branch, prs = watcher.fetch_open_prs("octocat", "example-repo")
+        self.github.set_prs([{"number": 1}, {"number": 2}], page_size=1)
+        branch, prs = watcher.fetch_open_prs("octocat", "example-repo")
 
         self.assertEqual(branch, "main")
         self.assertEqual([p["number"] for p in prs], [1, 2])
@@ -1472,8 +1441,8 @@ class WatcherTests(unittest.TestCase):
             re.sub(r"\$\{([A-Z0-9_]+)\}", lambda m: sample_values[m.group(1)], token)
             for token in data["args"]
         ]
-        with mock.patch.object(sys, "argv", argv):
-            parsed = watcher.parse_args()
+        self.assertEqual(argv[0], "watcher.py")
+        parsed = watcher.parse_args(argv[1:])
         self.assertIsInstance(parsed, watcher.argparse.Namespace)
 
 
