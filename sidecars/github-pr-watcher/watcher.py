@@ -752,6 +752,68 @@ def build_agent_prompt(
     return "\n".join(ln for ln in lines if ln is not None)
 
 
+AGENTAPI_BATCH_TARGET_RE = re.compile(
+    r'(?:"([^"]+\.exe)"|([^\s"]+\.exe))\s+agentapi\s+%\*',
+    re.IGNORECASE,
+)
+
+
+def unwrap_agentapi_cmd(executable: str) -> list[str]:
+    r"""Unwrap Windows agentapi.bat/.cmd wrappers directly to [language_server.exe, 'agentapi'].
+
+    On Windows, Antigravity currently exposes `agentapi` on PATH only as a `.bat`
+    shim (`"...\language_server.exe" agentapi %*`), and `agentapi` accepts prompts
+    only as a positional `argv` string (no `stdin` or `--file` flag). That hits
+    two Win32 `CreateProcessW` pitfalls (the "BatBadBut" / CVE-2024-24576 class of
+    batch-spawning issues):
+
+    1. `subprocess.run(["agentapi", ...], shell=False)` fails with `WinError 2`
+       because `CreateProcessW` does not search `PATHEXT` for `.bat`/`.cmd`.
+    2. Even with `shell=False`, passing a resolved `.bat`/`.cmd` path causes
+       `CreateProcessW` to silently rewrite the spawn to `cmd.exe /c ...`, while
+       Python serializes `argv` using MSVCRT rules (`list2cmdline`), not `cmd.exe`
+       rules. Because `cmd.exe` parses batch lines up to `\r`/`\n` before `%*`
+       expansion (even inside quotes), literal newlines cannot be escaped and
+       truncate multi-line prompts at line 1, while `%VAR%` and unbalanced `"` in
+       untrusted PR text enable environment expansion and batch command injection.
+
+    Extracting `[language_server.exe, "agentapi"]` runs the `.exe` directly via
+    `CreateProcessW` (skipping `cmd.exe`) and fails closed if an unexpected batch
+    wrapper is found. For normal executables (anything not ending in `.bat`/`.cmd`,
+    such as macOS/Linux binaries or a future native `agentapi.exe` on Windows),
+    `[executable]` is returned as-is without reading the file.
+    """
+    if executable.lower().endswith((".bat", ".cmd")):
+        try:
+            content = Path(executable).read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            raise RuntimeError(
+                f"Failed to read agentapi wrapper '{executable}': {exc}"
+            ) from exc
+        match = AGENTAPI_BATCH_TARGET_RE.search(content)
+        if not match:
+            raise RuntimeError(
+                f"Refusing to pass untrusted prompt through batch wrapper '{executable}': "
+                "could not unwrap native language_server.exe target."
+            )
+        exe_path = match.group(1) or match.group(2)
+        if not Path(exe_path).is_file():
+            raise RuntimeError(
+                f"Unwrapped agentapi target '{exe_path}' from '{executable}' does not exist."
+            )
+        return [exe_path, "agentapi"]
+    return [executable]
+
+
+def resolve_agentapi_cmd() -> list[str]:
+    found = shutil.which("agentapi")
+    if not found:
+        raise RuntimeError(
+            "Missing 'agentapi' on PATH. Run github-pr-watcher inside the Antigravity Desktop App."
+        )
+    return unwrap_agentapi_cmd(found)
+
+
 class _AgentApiBackend(Protocol):
     def send_message(
         self, conv_id: str, prompt: str, *, model: str = DEFAULT_MODEL
@@ -763,11 +825,12 @@ class _CliAgentApi:
     def send_message(
         self, conv_id: str, prompt: str, *, model: str = DEFAULT_MODEL
     ) -> bool:
+        agentapi_cmd = resolve_agentapi_cmd()
         model_val = (model or "").strip()
         model_args = [f"--model={model_val}"] if model_val else []
         proc = subprocess.run(
             [
-                "agentapi",
+                *agentapi_cmd,
                 "send-message",
                 "--as-user",
                 *model_args,
@@ -789,10 +852,11 @@ class _CliAgentApi:
         return False
 
     def new_conversation(self, prompt: str, *, model: str = DEFAULT_MODEL) -> str:
+        agentapi_cmd = resolve_agentapi_cmd()
         model_val = (model or "").strip()
         model_args = [f"--model={model_val}"] if model_val else []
         proc = subprocess.run(
-            ["agentapi", "new-conversation", *model_args, "--", prompt],
+            [*agentapi_cmd, "new-conversation", *model_args, "--", prompt],
             capture_output=True,
             text=True,
             timeout=60,

@@ -714,6 +714,46 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(cid, uuid2)
         self.assertEqual(pr_state.conversation_id, uuid2)
 
+    def test_unwrap_agentapi_cmd_unwraps_windows_batch_to_language_server_exe(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            exe_path = Path(tmpdir) / "language_server.exe"
+            exe_path.write_bytes(b"MZ")
+            bat_path = Path(tmpdir) / "agentapi.bat"
+            bat_path.write_text(
+                f'@echo off\r\n"{exe_path}" agentapi %*\r\n', encoding="utf-8"
+            )
+            self.assertEqual(
+                watcher.unwrap_agentapi_cmd(str(bat_path)),
+                [str(exe_path), "agentapi"],
+            )
+
+    def test_unwrap_agentapi_cmd_rejects_unrecognized_batch_wrapper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bat_path = Path(tmpdir) / "agentapi.bat"
+            bat_path.write_text(
+                "@echo off\r\ncall something_else.cmd %*\r\n", encoding="utf-8"
+            )
+            with self.assertRaises(RuntimeError):
+                watcher.unwrap_agentapi_cmd(str(bat_path))
+
+    def test_unwrap_agentapi_cmd_rejects_missing_unwrapped_exe_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_exe = Path(tmpdir) / "language_server.exe"
+            bat_path = Path(tmpdir) / "agentapi.bat"
+            bat_path.write_text(
+                f'@echo off\r\n"{missing_exe}" agentapi %*\r\n', encoding="utf-8"
+            )
+            with self.assertRaises(RuntimeError):
+                watcher.unwrap_agentapi_cmd(str(bat_path))
+
+    def test_unwrap_agentapi_cmd_preserves_direct_binary_path(self) -> None:
+        self.assertEqual(
+            watcher.unwrap_agentapi_cmd("/usr/local/bin/agentapi"),
+            ["/usr/local/bin/agentapi"],
+        )
+
     def test_verify_github_signature_accepts_valid_hmac(self) -> None:
         payload = b'{"action":"submitted"}'
         secret = "super-secret"
