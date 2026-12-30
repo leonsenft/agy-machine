@@ -123,8 +123,10 @@ def normalize_workspace_path(raw: str | None) -> str:
     if raw.startswith("file://"):
         parsed = urllib.parse.urlparse(raw)
         path = urllib.parse.unquote(parsed.path)
-        if os.name == "nt" and re.match(r"^/[A-Za-z]:", path):
-            path = path[1:]
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            return f"//{parsed.netloc}{path}"
+        if re.match(r"^/[A-Za-z]:(?=/|$)", path):
+            return path[1:]
         return path
     return raw
 
