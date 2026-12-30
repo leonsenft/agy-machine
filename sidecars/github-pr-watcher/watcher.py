@@ -52,7 +52,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from github_schema import (
     OPEN_PRS_QUERY,
@@ -64,7 +64,7 @@ from github_schema import (
     StatusContext,
     WebhookPayload,
 )
-from state import PrState, StateFile
+from state import ConversationId, PrState, StateFile
 
 FAILING_CONCLUSIONS = {
     "FAILURE",
@@ -101,6 +101,12 @@ WEBHOOK_SOCKET_TIMEOUT_SECS = 15.0
 DEFAULT_BRANCH = "main"
 DEFAULT_MODEL = "gemini-pro-orchestrator"
 MAX_OPEN_PR_PAGES = 10
+_CONVERSATION_ID_ADAPTER = TypeAdapter(ConversationId)
+UUID_IN_TEXT_RE = re.compile(
+    r"(?:conversation[_ -]?id\s*[:=]\s*|(?<![A-Za-z0-9._-]))"
+    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+    r"(?![A-Za-z0-9._-])"
+)
 
 
 def log(msg: str) -> None:
@@ -661,30 +667,39 @@ def evaluate_pr(
     return events
 
 
+def _as_conversation_id(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return _CONVERSATION_ID_ADAPTER.validate_python(value)
+    except ValidationError:
+        return None
+
+
 def parse_conversation_id(stdout: str) -> str | None:
     text = (stdout or "").strip()
     if not text:
         return None
-    # Try JSON output first
     try:
         parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+    else:
         if isinstance(parsed, dict):
             for key in ("conversation_id", "conversationId", "id"):
-                val = parsed.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
-        elif isinstance(parsed, str) and parsed.strip():
-            return parsed.strip()
-    except Exception:
-        pass
-    # Fallback: single token or last non-empty line containing an ID
+                if cid := _as_conversation_id(parsed.get(key)):
+                    return cid
+            return None
+        if isinstance(parsed, str):
+            return _as_conversation_id(parsed)
+        if parsed is None or isinstance(parsed, list | bool):
+            return None
+
+    # Fallback: single token or log line containing a UUID
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if len(lines) == 1 and " " not in lines[0]:
-        return lines[0]
-    match = re.search(
-        r"(?:conversation[_ -]?id\s*[:=]\s*|\b)([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b",
-        text,
-    )
+    if len(lines) == 1 and (cid := _as_conversation_id(lines[0])):
+        return cid
+    match = UUID_IN_TEXT_RE.search(text)
     return match.group(1) if match else None
 
 
