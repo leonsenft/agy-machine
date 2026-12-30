@@ -1,9 +1,9 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
-  "name": "agy-machine",
-  "displayName": "Antigravity Machine",
+  "name": "gravship",
+  "displayName": "Gravship",
   "version": "0.1.0",
-  "description": "End-to-end GitHub PR lifecycle automation for Antigravity.",
+  "description": "Autonomous agentic SDLC for GitHub: take work from issue handoff and implementation through code review, CI recovery, and merge.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Pick up a GitHub issue, implement it, and open stacked PRs",
@@ -14,11 +14,12 @@
     "name": "Leon Senft",
     "url": "https://github.com/leonsenft"
   },
-  "homepage": "https://github.com/leonsenft/agy-machine",
-  "repository": "https://github.com/leonsenft/agy-machine",
+  "homepage": "https://github.com/leonsenft/gravship",
+  "repository": "https://github.com/leonsenft/gravship",
   "license": "MIT",
   "keywords": [
     "github",
+    "sdlc",
     "pull-requests",
     "automation",
     "sidecar",

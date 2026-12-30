@@ -1,6 +1,6 @@
-# Antigravity Machine
+# Gravship
 
-An autonomous GitHub workflow plugin for **Google Antigravity** (App & CLI) that runs on your existing Antigravity subscription — **0 LLM tokens and 0 chat noise while idle**.
+Autonomous **agentic SDLC** for GitHub in **Google Antigravity** (App & CLI) that runs on your existing Antigravity subscription — **0 LLM tokens and 0 chat noise while idle**.
 
 Automates the **Pull Request lifecycle** end-to-end (implementing issues, responding to review feedback and CI failures, and merging approved PRs) and is designed to grow into **proactive issue/task automation**.
 
@@ -43,18 +43,18 @@ GitHub App Webhook ──► HTTPS Tunnel / Proxy ──► Local PR Watcher
 ### 1. Install the Plugin
 
 ```bash
-git clone https://github.com/leonsenft/agy-machine.git
-agy plugin install ./agy-machine
+git clone https://github.com/leonsenft/gravship.git
+agy plugin install ./gravship
 ```
 
-*(Alternatively, copy or symlink the repository into `~/.gemini/config/plugins/agy-machine`.)*
+*(Alternatively, copy or symlink the repository into `~/.gemini/config/plugins/gravship`.)*
 
 ### 2. Configure & Enable in the Antigravity App
 
 Because the sidecar declares setup arguments and scoped permissions, Antigravity installs the plugin **Disabled** until you review and enable it:
 
 1. Open **Antigravity App** → **Plugins** → **Installed**.
-2. Click **More actions (`⋮`)** on **Antigravity Machine** → **Enable**.
+2. Click **More actions (`⋮`)** on **Gravship** → **Enable**.
 3. Fill in the **Set Up** dialog (see [`sidecars/github-pr-watcher/sidecar.json`](sidecars/github-pr-watcher/sidecar.json) for field descriptions and defaults; polling is enabled by default with webhooks disabled).
 4. Review the scoped **Agent Permissions** and click **Enable**.
 
