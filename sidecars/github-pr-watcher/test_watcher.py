@@ -1644,6 +1644,18 @@ class WatcherTests(unittest.TestCase):
             "/home/user/my repo",
         )
 
+    def test_normalize_workspace_path_decodes_windows_drive_uri(self) -> None:
+        self.assertEqual(
+            watcher.normalize_workspace_path("file:///D%3A/Projects/My%20Game"),
+            "D:/Projects/My Game",
+        )
+
+    def test_normalize_workspace_path_preserves_windows_unc_uri(self) -> None:
+        self.assertEqual(
+            watcher.normalize_workspace_path("file://fileserver/share/repo"),
+            "//fileserver/share/repo",
+        )
+
     def test_summarize_checks_returns_none_when_rollup_missing(self) -> None:
         pr = make_pr(rollup_state=None)
         self.assertEqual(watcher.summarize_checks(pr), ("NONE", []))
