@@ -163,7 +163,7 @@ class _CliGitHubApi:
         cursor: str | None,
         workspace: str = "",
     ) -> dict[str, Any]:
-        base_cmd = [
+        cmd = [
             "gh",
             "app-auth",
             "exec",
@@ -173,16 +173,17 @@ class _CliGitHubApi:
             "gh",
             "api",
             "graphql",
-            "-f",
-            f"query={OPEN_PRS_QUERY}",
-            "-f",
-            f"owner={owner}",
-            "-f",
-            f"repo={repo}",
+            "-X",
+            "POST",
+            "--input",
+            "-",
         ]
-        cmd = [*base_cmd, "-f", f"cursor={cursor}"] if cursor else base_cmd
+        variables: dict[str, Any] = {"owner": owner, "repo": repo}
+        if cursor:
+            variables["cursor"] = cursor
         proc = subprocess.run(
             cmd,
+            input=json.dumps({"query": OPEN_PRS_QUERY, "variables": variables}),
             capture_output=True,
             text=True,
             timeout=30,
