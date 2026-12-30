@@ -30,6 +30,7 @@ from github_schema import (
     Review,
     StatusCheckRollup,
     StatusContext,
+    WebhookPayload,
 )
 from state import PrState, StateFile
 
@@ -115,6 +116,10 @@ def make_failing_pr(
         ],
         **overrides,
     )
+
+
+def encode_webhook(payload: WebhookPayload) -> bytes:
+    return payload.model_dump_json(by_alias=True, exclude_unset=True).encode()
 
 
 def sign_payload(secret: str, payload: bytes) -> str:
@@ -232,7 +237,7 @@ class WatcherTests(unittest.TestCase):
         *,
         secret: str = "test-webhook-secret",
         max_body_bytes: int = watcher.MAX_WEBHOOK_BODY_BYTES,
-        target_repo: str = "",
+        target_repo: str = "octocat/example-repo",
     ) -> tuple[int, threading.Event]:
         wake = threading.Event()
         server = watcher.start_webhook_server(
@@ -766,29 +771,6 @@ class WatcherTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             self.assertEqual(json.loads(resp.read()), {"ok": True, "event": "ping"})
         self.assertFalse(wake.is_set())
-
-    def test_webhook_server_wakes_on_signed_review_event(self) -> None:
-        secret = "test-webhook-secret"
-        port, wake = self._start_test_webhook_server(secret=secret)
-        ev_body = b'{"action":"submitted"}'
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/",
-            data=ev_body,
-            headers={
-                "X-GitHub-Event": "pull_request_review",
-                "X-Hub-Signature-256": sign_payload(secret, ev_body),
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req) as resp:
-            self.assertEqual(resp.status, 202)
-        self.assertTrue(wake.is_set())
-
-    def test_start_webhook_server_requires_non_placeholder_secret(self) -> None:
-        for invalid in ("", "disabled", "NONE"):
-            with self.subTest(secret=invalid):
-                with self.assertRaises(ValueError):
-                    watcher.start_webhook_server(0, invalid, threading.Event())
 
     def test_webhook_rejects_oversized_payload(self) -> None:
         port, wake = self._start_test_webhook_server(max_body_bytes=32)
@@ -1481,9 +1463,19 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(events[0]["details"]["threadComments"][0]["rootCommentId"], 1)
 
     def test_should_wake_ignores_cross_repo_webhook(self) -> None:
-        payload = json.dumps(
-            {"action": "submitted", "repository": {"full_name": "octocat/other-repo"}}
-        ).encode()
+        payload = encode_webhook(
+            WebhookPayload(action="submitted", repository="octocat/other-repo")
+        )
+        self.assertFalse(
+            watcher.should_wake_for_webhook(
+                "pull_request_review",
+                payload,
+                target_repo="octocat/example-repo",
+            )
+        )
+
+    def test_should_wake_ignores_missing_repository(self) -> None:
+        payload = encode_webhook(WebhookPayload(action="submitted"))
         self.assertFalse(
             watcher.should_wake_for_webhook(
                 "pull_request_review",
@@ -1493,9 +1485,9 @@ class WatcherTests(unittest.TestCase):
         )
 
     def test_should_wake_matches_target_repo_case_insensitively(self) -> None:
-        payload = json.dumps(
-            {"action": "submitted", "repository": {"full_name": "Octocat/Example-Repo"}}
-        ).encode()
+        payload = encode_webhook(
+            WebhookPayload(action="submitted", repository="Octocat/Example-Repo")
+        )
         self.assertTrue(
             watcher.should_wake_for_webhook(
                 "pull_request_review",
@@ -1505,12 +1497,9 @@ class WatcherTests(unittest.TestCase):
         )
 
     def test_should_wake_ignores_in_progress_check_run(self) -> None:
-        payload = json.dumps(
-            {
-                "action": "in_progress",
-                "repository": {"full_name": "octocat/example-repo"},
-            }
-        ).encode()
+        payload = encode_webhook(
+            WebhookPayload(action="in_progress", repository="octocat/example-repo")
+        )
         self.assertFalse(
             watcher.should_wake_for_webhook(
                 "check_run", payload, target_repo="octocat/example-repo"
@@ -1518,27 +1507,88 @@ class WatcherTests(unittest.TestCase):
         )
 
     def test_should_wake_allows_completed_check_run(self) -> None:
-        payload = json.dumps(
-            {"action": "completed", "repository": {"full_name": "octocat/example-repo"}}
-        ).encode()
+        payload = encode_webhook(
+            WebhookPayload(action="completed", repository="octocat/example-repo")
+        )
         self.assertTrue(
             watcher.should_wake_for_webhook(
                 "check_run", payload, target_repo="octocat/example-repo"
             )
         )
 
-    def test_should_wake_ignores_non_pr_issue_comment(self) -> None:
-        payload = json.dumps({"action": "created", "issue": {"number": 5}}).encode()
+    def test_should_wake_allows_resolved_review_thread(self) -> None:
+        payload = encode_webhook(
+            WebhookPayload(action="resolved", repository="octocat/example-repo")
+        )
+        self.assertTrue(
+            watcher.should_wake_for_webhook(
+                "pull_request_review_thread",
+                payload,
+                target_repo="octocat/example-repo",
+            )
+        )
+
+    def test_should_wake_ignores_unresolved_review_thread(self) -> None:
+        payload = encode_webhook(
+            WebhookPayload(action="unresolved", repository="octocat/example-repo")
+        )
         self.assertFalse(
-            watcher.should_wake_for_webhook("issue_comment", payload, target_repo="")
+            watcher.should_wake_for_webhook(
+                "pull_request_review_thread",
+                payload,
+                target_repo="octocat/example-repo",
+            )
+        )
+
+    def test_should_wake_ignores_non_pr_issue_comment(self) -> None:
+        payload = encode_webhook(
+            WebhookPayload(
+                action="created",
+                repository="octocat/example-repo",
+                issue_is_pull_request=False,
+            )
+        )
+        self.assertFalse(
+            watcher.should_wake_for_webhook(
+                "issue_comment", payload, target_repo="octocat/example-repo"
+            )
         )
 
     def test_should_wake_allows_pr_issue_comment(self) -> None:
-        payload = json.dumps(
-            {"action": "created", "issue": {"number": 5, "pull_request": {}}}
-        ).encode()
+        payload = encode_webhook(
+            WebhookPayload(
+                action="created",
+                repository="octocat/example-repo",
+                issue_is_pull_request=True,
+            )
+        )
         self.assertTrue(
-            watcher.should_wake_for_webhook("issue_comment", payload, target_repo="")
+            watcher.should_wake_for_webhook(
+                "issue_comment", payload, target_repo="octocat/example-repo"
+            )
+        )
+
+    def test_should_wake_ignores_edited_pr_issue_comment(self) -> None:
+        payload = encode_webhook(
+            WebhookPayload(
+                action="edited",
+                repository="octocat/example-repo",
+                issue_is_pull_request=True,
+            )
+        )
+        self.assertFalse(
+            watcher.should_wake_for_webhook(
+                "issue_comment", payload, target_repo="octocat/example-repo"
+            )
+        )
+
+    def test_should_wake_ignores_malformed_payload(self) -> None:
+        self.assertFalse(
+            watcher.should_wake_for_webhook(
+                "pull_request_review",
+                b"not-json",
+                target_repo="octocat/example-repo",
+            )
         )
 
     def test_webhook_server_ignores_cross_repo_request(self) -> None:
@@ -1547,9 +1597,9 @@ class WatcherTests(unittest.TestCase):
             secret=secret,
             target_repo="octocat/example-repo",
         )
-        payload = json.dumps(
-            {"action": "submitted", "repository": {"full_name": "octocat/other-repo"}}
-        ).encode()
+        payload = encode_webhook(
+            WebhookPayload(action="submitted", repository="octocat/other-repo")
+        )
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/",
             data=payload,
@@ -1569,9 +1619,9 @@ class WatcherTests(unittest.TestCase):
             secret=secret,
             target_repo="octocat/example-repo",
         )
-        payload = json.dumps(
-            {"action": "submitted", "repository": {"full_name": "Octocat/Example-Repo"}}
-        ).encode()
+        payload = encode_webhook(
+            WebhookPayload(action="submitted", repository="Octocat/Example-Repo")
+        )
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/",
             data=payload,

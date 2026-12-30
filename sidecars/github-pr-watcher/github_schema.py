@@ -1,10 +1,17 @@
-"""GitHub GraphQL query and response schema models for the PR watcher."""
+"""GitHub GraphQL and webhook payload schema models for the PR watcher."""
 
 from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    StrictBool,
+)
 from pydantic.alias_generators import to_camel
 
 OPEN_PRS_QUERY = """
@@ -229,3 +236,28 @@ class RepositoryOpenPrsPage(_GraphQLModel):
         Field(default=None, alias="defaultBranchRef")
     )
     pull_requests: Connection[PullRequest] = Field(default_factory=Connection)
+
+
+def _unwrap_issue_is_pr(value: Any) -> Any:
+    if isinstance(value, dict):
+        pr = value.get("pull_request")
+        if pr is not None and not isinstance(pr, dict):
+            raise ValueError("issue.pull_request must be an object")
+        return pr is not None
+    return value
+
+
+class WebhookPayload(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, frozen=True)
+
+    action: str = ""
+    repository: Annotated[
+        str,
+        BeforeValidator(_unwrap_field("full_name")),
+        PlainSerializer(lambda v: {"full_name": v}),
+    ] = ""
+    issue_is_pull_request: Annotated[
+        StrictBool,
+        BeforeValidator(_unwrap_issue_is_pr),
+        PlainSerializer(lambda v: {"pull_request": {}} if v else {}),
+    ] = Field(default=False, alias="issue")

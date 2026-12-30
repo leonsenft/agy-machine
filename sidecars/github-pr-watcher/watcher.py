@@ -28,8 +28,8 @@ Trigger modes:
 - Optional push mode (`--webhook-port 8787`): also listens for signed GitHub
   webhooks (`X-Hub-Signature-256` with `$GITHUB_WEBHOOK_SECRET`) to wake the
   sync loop immediately on `pull_request`, `pull_request_review`,
-  `pull_request_review_comment`, `issue_comment`, `check_suite`, `check_run`,
-  or `workflow_run`.
+  `pull_request_review_comment`, `pull_request_review_thread`, `issue_comment`,
+  `check_suite`, `check_run`, or `workflow_run`.
 """
 
 from __future__ import annotations
@@ -52,6 +52,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
+from pydantic import ValidationError
+
 from github_schema import (
     OPEN_PRS_QUERY,
     CheckRun,
@@ -60,6 +62,7 @@ from github_schema import (
     RepositoryOpenPrsPage,
     Review,
     StatusContext,
+    WebhookPayload,
 )
 from state import PrState, StateFile
 
@@ -72,17 +75,27 @@ FAILING_CONCLUSIONS = {
 FAILING_STATUS_STATES = {"FAILURE", "ERROR"}
 PENDING_STATUS_STATES = {"EXPECTED", "PENDING"}
 MERGEABLE_STATE_STATUSES = {"CLEAN", "HAS_HOOKS"}
-WAKE_WEBHOOK_EVENTS = {
-    "pull_request",
-    "pull_request_review",
-    "pull_request_review_comment",
-    "issue_comment",
-    "check_suite",
-    "check_run",
-    "workflow_run",
+WEBHOOK_WAKE_ACTIONS: dict[str, frozenset[str]] = {
+    "pull_request": frozenset(
+        {
+            "opened",
+            "reopened",
+            "closed",
+            "synchronize",
+            "ready_for_review",
+            "edited",
+        }
+    ),
+    "pull_request_review": frozenset({"submitted", "dismissed"}),
+    "pull_request_review_comment": frozenset({"created", "deleted"}),
+    "pull_request_review_thread": frozenset({"resolved"}),
+    "issue_comment": frozenset({"created"}),
+    "check_suite": frozenset({"completed"}),
+    "check_run": frozenset({"completed"}),
+    "workflow_run": frozenset({"completed"}),
 }
 TRUSTED_COMMENT_ASSOCIATIONS = {"OWNER", "COLLABORATOR", "MEMBER"}
-DISABLED_WEBHOOK_SECRET_PLACEHOLDERS = {"disabled", "unused", "none"}
+DISABLED_WEBHOOK_SECRET = "disabled"
 MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
 WEBHOOK_SOCKET_TIMEOUT_SECS = 15.0
 DEFAULT_BRANCH = "main"
@@ -828,42 +841,27 @@ def verify_github_signature(
     return hmac.compare_digest(expected, sig_header.strip())
 
 
-CHECK_WAKE_ACTIONS = {"completed", "rerequested", ""}
 WEBHOOK_DEBOUNCE_SECS = 1.5
 
 
 def should_wake_for_webhook(
     gh_event: str,
     payload_bytes: bytes,
-    target_repo: str = "",
+    target_repo: str,
 ) -> bool:
-    if gh_event not in WAKE_WEBHOOK_EVENTS:
+    allowed_actions = WEBHOOK_WAKE_ACTIONS.get(gh_event)
+    if allowed_actions is None:
         return False
-    payload: dict[str, Any] = {}
-    if payload_bytes:
-        try:
-            parsed = json.loads(payload_bytes.decode("utf-8"))
-            if isinstance(parsed, dict):
-                payload = parsed
-        except Exception:
-            return not target_repo
+    try:
+        payload = WebhookPayload.model_validate_json(payload_bytes)
+    except ValidationError:
+        return False
 
-    if target_repo:
-        repo_full = (
-            ((payload.get("repository") or {}).get("full_name") or "").strip().lower()
-        )
-        if repo_full and repo_full != target_repo.strip().lower():
-            return False
-
-    action = (payload.get("action") or "").strip().lower()
-    if gh_event in {"check_run", "check_suite", "workflow_run"}:
-        if action not in CHECK_WAKE_ACTIONS:
-            return False
-    elif gh_event == "issue_comment":
-        issue = payload.get("issue")
-        if isinstance(issue, dict) and "pull_request" not in issue:
-            return False
-    return True
+    return (
+        payload.repository.lower() == target_repo.lower()
+        and payload.action in allowed_actions
+        and (gh_event != "issue_comment" or payload.issue_is_pull_request)
+    )
 
 
 def start_webhook_server(
@@ -871,75 +869,57 @@ def start_webhook_server(
     secret: str,
     wake_event: threading.Event,
     *,
+    target_repo: str,
     max_body_bytes: int = MAX_WEBHOOK_BODY_BYTES,
-    target_repo: str = "",
 ) -> http.server.ThreadingHTTPServer:
-    if not secret or secret.strip().lower() in DISABLED_WEBHOOK_SECRET_PLACEHOLDERS:
-        raise ValueError(
-            "GITHUB_WEBHOOK_SECRET must be configured when the webhook server is enabled"
-        )
-
     class Handler(http.server.BaseHTTPRequestHandler):
         timeout = WEBHOOK_SOCKET_TIMEOUT_SECS
 
+        def _respond(
+            self, status: int, body: bytes, content_type: str = "text/plain"
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self) -> None:  # noqa: N802
             if self.path.rstrip("/") == "/health":
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"status":"ok"}\n')
+                self._respond(200, b'{"status":"ok"}\n', "application/json")
                 return
-            self.send_response(404)
-            self.end_headers()
-            self.wfile.write(b"not found\n")
+            self._respond(404, b"not found\n")
 
         def do_POST(self) -> None:  # noqa: N802
             raw_length = self.headers.get("Content-Length")
             if raw_length is None:
-                self.send_response(411)
-                self.end_headers()
-                self.wfile.write(b"missing content-length\n")
+                self._respond(411, b"missing content-length\n")
                 return
             try:
                 length = int(raw_length)
+                if length < 0:
+                    raise ValueError
             except ValueError:
-                self.send_response(400)
-                self.end_headers()
-                self.wfile.write(b"invalid content-length\n")
-                return
-            if length < 0:
-                self.send_response(400)
-                self.end_headers()
-                self.wfile.write(b"invalid content-length\n")
+                self._respond(400, b"invalid content-length\n")
                 return
             if length > max_body_bytes:
-                self.send_response(413)
-                self.end_headers()
-                self.wfile.write(b"payload too large\n")
+                self._respond(413, b"payload too large\n")
                 return
 
             body = self.rfile.read(length)
-            sig = self.headers.get("X-Hub-Signature-256")
-            if not verify_github_signature(secret, body, sig):
-                self.send_response(401)
-                self.end_headers()
-                self.wfile.write(b"invalid signature\n")
+            if not verify_github_signature(
+                secret, body, self.headers.get("X-Hub-Signature-256")
+            ):
+                self._respond(401, b"invalid signature\n")
                 return
-            gh_event = (self.headers.get("X-GitHub-Event") or "").strip().lower()
+            gh_event = self.headers.get("X-GitHub-Event", "").strip().lower()
             if gh_event == "ping":
                 log("GitHub webhook ping received and verified.")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"ok":true,"event":"ping"}\n')
+                self._respond(200, b'{"ok":true,"event":"ping"}\n', "application/json")
                 return
             if should_wake_for_webhook(gh_event, body, target_repo=target_repo):
                 log(f"Webhook received ({gh_event}); waking sync loop immediately")
                 wake_event.set()
-            self.send_response(202)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"ok":true,"status":"accepted"}\n')
+            self._respond(202, b'{"ok":true,"status":"accepted"}\n', "application/json")
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -1082,16 +1062,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             "(e.g. --bot-login my-agent)."
         )
         return 2
-    webhook_secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "").strip()
-    if args.webhook_port > 0 and (
-        not webhook_secret
-        or webhook_secret.lower() in DISABLED_WEBHOOK_SECRET_PLACEHOLDERS
-    ):
-        log(
-            "GITHUB_WEBHOOK_SECRET must be set to a real secret when --webhook-port "
-            f"({args.webhook_port}) > 0 (set --webhook-port 0 to disable the webhook listener)."
-        )
-        return 2
+    webhook_secret = ""
+    if args.webhook_port > 0:
+        webhook_secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "").strip()
+        if not webhook_secret or webhook_secret.lower() == DISABLED_WEBHOOK_SECRET:
+            log(
+                "GITHUB_WEBHOOK_SECRET must be set to a real secret when --webhook-port "
+                f"({args.webhook_port}) > 0 (set --webhook-port 0 to disable the webhook listener)."
+            )
+            return 2
     owner, repo = args.repo.split("/", 1)
     workspace = normalize_workspace_path(args.workspace)
     if workspace and not Path(workspace).is_dir():
