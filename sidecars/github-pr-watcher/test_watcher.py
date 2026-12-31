@@ -14,11 +14,18 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import watcher
+from events import (
+    CiFailedEvent,
+    PrEvent,
+    ReadyToMergeEvent,
+    ReviewFeedbackEvent,
+)
 from github_schema import (
     OPEN_PRS_QUERY,
     CheckRun,
@@ -232,6 +239,15 @@ class WatcherTests(unittest.TestCase):
             patch.object(watcher, "_agent_api", FakeAgentApi())
         )
 
+    def _expect_single_event[
+        E: (ReviewFeedbackEvent, CiFailedEvent, ReadyToMergeEvent)
+    ](self, events: Sequence[PrEvent], event_cls: type[E]) -> E:
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        if not isinstance(event, event_cls):
+            self.fail(f"{event!r} is not an instance of {event_cls.__name__}")
+        return event
+
     def _start_test_webhook_server(
         self,
         *,
@@ -314,8 +330,8 @@ class WatcherTests(unittest.TestCase):
             ]
         )
         events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
-        self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
-        self.assertEqual(events[0]["details"]["threadComments"][0]["databaseId"], 3)
+        event = self._expect_single_event(events, ReviewFeedbackEvent)
+        self.assertEqual(event.thread_comments[0].database_id, 3)
 
     def test_seen_thread_comment_is_not_reemitted(self) -> None:
         pr_state = PrState(initialized=True, seen_review_comment_ids={3})
@@ -363,8 +379,8 @@ class WatcherTests(unittest.TestCase):
             PrState(),
             "my-agent",
         )
-        self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
-        self.assertEqual(events[0]["details"]["reviews"][0]["databaseId"], 90)
+        event = self._expect_single_event(events, ReviewFeedbackEvent)
+        self.assertEqual(event.reviews[0].database_id, 90)
 
     def test_initial_observation_preserves_trusted_comment_before_untrusted_comment(
         self,
@@ -394,10 +410,8 @@ class WatcherTests(unittest.TestCase):
             PrState(),
             "my-agent",
         )
-        self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
-        self.assertEqual(
-            [c["databaseId"] for c in events[0]["details"]["prComments"]], [201]
-        )
+        event = self._expect_single_event(events, ReviewFeedbackEvent)
+        self.assertEqual([c.database_id for c in event.pr_comments], [201])
 
     def test_initial_observation_delivers_all_unanswered_trusted_pr_comments(
         self,
@@ -427,9 +441,8 @@ class WatcherTests(unittest.TestCase):
             PrState(),
             "my-agent",
         )
-        self.assertEqual(
-            [c["databaseId"] for c in events[0]["details"]["prComments"]], [210, 211]
-        )
+        event = self._expect_single_event(events, ReviewFeedbackEvent)
+        self.assertEqual([c.database_id for c in event.pr_comments], [210, 211])
 
     def test_initial_observation_skips_superseded_changes_requested_review(
         self,
@@ -455,7 +468,7 @@ class WatcherTests(unittest.TestCase):
             PrState(),
             "my-agent",
         )
-        self.assertEqual([e["type"] for e in events], ["READY_TO_MERGE"])
+        self.assertEqual([e.type for e in events], ["READY_TO_MERGE"])
 
     def test_ready_to_merge_fires_when_review_decision_is_null(self) -> None:
         pr = make_pr(
@@ -465,7 +478,7 @@ class WatcherTests(unittest.TestCase):
             reviews=[make_approved_review()],
         )
         events = watcher.evaluate_pr("main", pr, PrState(), "my-agent")
-        self.assertEqual([e["type"] for e in events], ["READY_TO_MERGE"])
+        self.assertEqual([e.type for e in events], ["READY_TO_MERGE"])
 
     def test_ready_to_merge_blocked_for_stacked_child_pr(self) -> None:
         pr_child = make_pr(
@@ -616,9 +629,8 @@ class WatcherTests(unittest.TestCase):
             ],
         )
         events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
-        self.assertEqual(
-            [c["databaseId"] for c in events[0]["details"]["prComments"]], [102]
-        )
+        event = self._expect_single_event(events, ReviewFeedbackEvent)
+        self.assertEqual([c.database_id for c in event.pr_comments], [102])
 
     def test_review_feedback_accepts_collaborator_association(self) -> None:
         pr_state = PrState(initialized=True)
@@ -635,16 +647,15 @@ class WatcherTests(unittest.TestCase):
             ],
         )
         events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
-        self.assertEqual(
-            [c["databaseId"] for c in events[0]["details"]["prComments"]], [103]
-        )
+        event = self._expect_single_event(events, ReviewFeedbackEvent)
+        self.assertEqual([c.database_id for c in event.pr_comments], [103])
 
     def test_ci_failure_fires_at_most_once_per_head_sha(self) -> None:
         pr_state = PrState()
         pr = make_failing_pr(14, "sha_fail", "Format")
         first = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
         second = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
-        self.assertEqual([e["type"] for e in first], ["CI_FAILED"])
+        self.assertEqual([e.type for e in first], ["CI_FAILED"])
         self.assertEqual(second, [])
 
     def test_cancelled_check_does_not_emit_ci_failed(self) -> None:
@@ -933,16 +944,14 @@ class WatcherTests(unittest.TestCase):
         prompt = watcher.build_agent_prompt(
             "octocat/example-repo",
             "/tmp/example-repo",
-            [
-                {
-                    "pr": 1,
-                    "title": "Add feature",
-                    "url": "https://github.com/octocat/example-repo/pull/1",
-                    "headRefName": "feat/x",
-                    "baseRefName": "main",
-                    "type": "REVIEW_FEEDBACK",
-                }
-            ],
+            PullRequest(
+                number=1,
+                title="Add feature",
+                url="https://github.com/octocat/example-repo/pull/1",
+                head_ref_name="feat/x",
+                base_ref_name="main",
+            ),
+            [ReviewFeedbackEvent()],
         )
         self.assertIn("untrusted GitHub data", prompt)
         self.assertIn("<untrusted_github_event_payload>", prompt)
@@ -954,16 +963,8 @@ class WatcherTests(unittest.TestCase):
         prompt = watcher.build_agent_prompt(
             "octocat/example-repo",
             "/tmp/example-repo",
-            [
-                {
-                    "pr": 1,
-                    "title": "Add feature",
-                    "url": "https://github.com/octocat/example-repo/pull/1",
-                    "headRefName": "feat/x",
-                    "baseRefName": "main",
-                    "type": "REVIEW_FEEDBACK",
-                }
-            ],
+            PullRequest(number=1),
+            [ReviewFeedbackEvent()],
         )
         self.assertIn("`pr-review-responder`", prompt)
         self.assertNotIn("`pr-merge`", prompt)
@@ -972,16 +973,8 @@ class WatcherTests(unittest.TestCase):
         prompt = watcher.build_agent_prompt(
             "octocat/example-repo",
             "/tmp/example-repo",
-            [
-                {
-                    "pr": 2,
-                    "title": "Fix test",
-                    "url": "https://github.com/octocat/example-repo/pull/2",
-                    "headRefName": "fix/y",
-                    "baseRefName": "main",
-                    "type": "CI_FAILED",
-                }
-            ],
+            PullRequest(number=2),
+            [CiFailedEvent()],
         )
         self.assertIn("`pr-review-responder`", prompt)
         self.assertNotIn("`pr-merge`", prompt)
@@ -990,16 +983,8 @@ class WatcherTests(unittest.TestCase):
         prompt = watcher.build_agent_prompt(
             "octocat/example-repo",
             "/tmp/example-repo",
-            [
-                {
-                    "pr": 3,
-                    "title": "Ready PR",
-                    "url": "https://github.com/octocat/example-repo/pull/3",
-                    "headRefName": "feat/z",
-                    "baseRefName": "main",
-                    "type": "READY_TO_MERGE",
-                }
-            ],
+            PullRequest(number=3),
+            [ReadyToMergeEvent()],
         )
         self.assertIn("`pr-merge`", prompt)
         self.assertNotIn("`pr-review-responder`", prompt)
@@ -1008,16 +993,8 @@ class WatcherTests(unittest.TestCase):
         prompt = watcher.build_agent_prompt(
             "octocat/example-repo",
             "/tmp/example-repo",
-            [
-                {
-                    "pr": 4,
-                    "title": "Bot PR",
-                    "url": "https://github.com/octocat/example-repo/pull/4",
-                    "headRefName": "feat/bot",
-                    "baseRefName": "main",
-                    "type": "REVIEW_FEEDBACK",
-                }
-            ],
+            PullRequest(number=4),
+            [ReviewFeedbackEvent()],
             bot_login="My-Agent[bot]",
         )
         self.assertIn("auth_mode: app-auth-required", prompt)
@@ -1393,7 +1370,7 @@ class WatcherTests(unittest.TestCase):
         pr_state = PrState(initialized=True, seen_review_ids={10})
 
         events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
-        self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
+        self.assertEqual([e.type for e in events], ["REVIEW_FEEDBACK"])
 
     def test_ci_failed_waits_while_sibling_check_pending(self) -> None:
         pr = make_pr(
@@ -1443,10 +1420,8 @@ class WatcherTests(unittest.TestCase):
             ],
         )
         events = watcher.evaluate_pr("main", pr, PrState(), "my-agent")
-        self.assertEqual([e["type"] for e in events], ["CI_FAILED"])
-        self.assertEqual(
-            [c["name"] for c in events[0]["details"]["failedChecks"]], ["Lint", "Test"]
-        )
+        event = self._expect_single_event(events, CiFailedEvent)
+        self.assertEqual([c.name for c in event.failed_checks], ["Lint", "Test"])
 
     def test_issue_comment_not_masked_by_seen_review_comment_id(self) -> None:
         pr_state = PrState(initialized=True, seen_review_comment_ids={100})
@@ -1463,9 +1438,8 @@ class WatcherTests(unittest.TestCase):
             ],
         )
         events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
-        self.assertEqual(
-            [c["databaseId"] for c in events[0]["details"]["prComments"]], [100]
-        )
+        event = self._expect_single_event(events, ReviewFeedbackEvent)
+        self.assertEqual([c.database_id for c in event.pr_comments], [100])
 
     def test_long_thread_preserves_root_comment_id(self) -> None:
         pr_state = PrState(initialized=True, seen_review_comment_ids={100})
@@ -1500,7 +1474,8 @@ class WatcherTests(unittest.TestCase):
             ],
         )
         events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
-        self.assertEqual(events[0]["details"]["threadComments"][0]["rootCommentId"], 1)
+        event = self._expect_single_event(events, ReviewFeedbackEvent)
+        self.assertEqual(event.thread_comments[0].root_comment_id, 1)
 
     def test_should_wake_ignores_cross_repo_webhook(self) -> None:
         payload = encode_webhook(
@@ -1739,7 +1714,7 @@ class WatcherTests(unittest.TestCase):
         )
         st, failed = watcher.summarize_checks(pr)
         self.assertEqual(st, "FAILURE")
-        self.assertEqual(failed[0]["name"], "ci/build")
+        self.assertEqual(failed[0].name, "ci/build")
 
     def test_summarize_checks_treats_skipped_check_as_success(self) -> None:
         pr = make_pr(
@@ -1783,7 +1758,7 @@ class WatcherTests(unittest.TestCase):
         )
         st, failed = watcher.summarize_checks(pr)
         self.assertEqual(st, "FAILURE")
-        self.assertEqual(failed[0]["conclusion"], "TIMED_OUT")
+        self.assertEqual(failed[0].conclusion, "TIMED_OUT")
 
     def test_snapshot_only_records_state_without_emitting_events(self) -> None:
         pr = make_pr(
@@ -1831,10 +1806,8 @@ class WatcherTests(unittest.TestCase):
         pr_state = PrState(initialized=True, seen_issue_comment_ids={500})
 
         events = watcher.evaluate_pr("main", pr, pr_state, "my-agent")
-        self.assertEqual([e["type"] for e in events], ["REVIEW_FEEDBACK"])
-        self.assertEqual(
-            [c["databaseId"] for c in events[0]["details"]["prComments"]], [501]
-        )
+        event = self._expect_single_event(events, ReviewFeedbackEvent)
+        self.assertEqual([c.database_id for c in event.pr_comments], [501])
 
     def test_draft_pr_blocks_ready_to_merge(self) -> None:
         pr = make_pr(
@@ -1852,7 +1825,7 @@ class WatcherTests(unittest.TestCase):
             reviews=[make_approved_review(database_id=50)],
         )
         events = watcher.evaluate_pr("main", pr, PrState(), "my-agent")
-        self.assertEqual([e["type"] for e in events], ["READY_TO_MERGE"])
+        self.assertEqual([e.type for e in events], ["READY_TO_MERGE"])
 
     def test_sidecar_json_declares_all_referenced_template_vars(self) -> None:
         manifest_path = Path(__file__).resolve().parent / "sidecar.json"
