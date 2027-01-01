@@ -67,8 +67,4 @@ class ReadyToMergeEvent(_EventModel):
 
 type PrEvent = ReviewFeedbackEvent | CiFailedEvent | ReadyToMergeEvent
 
-_PR_EVENTS_ADAPTER = TypeAdapter(Sequence[PrEvent])
-
-
-def dump_pr_events_json(events: Sequence[PrEvent], *, indent: int | None = 2) -> str:
-    return _PR_EVENTS_ADAPTER.dump_json(events, indent=indent).decode("utf-8")
+PR_EVENTS_ADAPTER = TypeAdapter(Sequence[PrEvent])
