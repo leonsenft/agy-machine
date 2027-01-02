@@ -111,11 +111,19 @@ WEBHOOK_SOCKET_TIMEOUT_SECS = 15.0
 DEFAULT_BRANCH = "main"
 DEFAULT_MODEL = "gemini-pro-orchestrator"
 MAX_OPEN_PR_PAGES = 10
+VALID_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 def log(msg: str) -> None:
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     print(f"[{ts}] [pr-watcher] {msg}", file=sys.stderr, flush=True)
+
+
+def is_valid_repo_nwo(repo_nwo: str) -> bool:
+    if not VALID_REPO_RE.fullmatch(repo_nwo):
+        return False
+    owner, repo = repo_nwo.split("/", 1)
+    return owner not in {".", ".."} and repo not in {".", ".."}
 
 
 def normalize_login(login: str | None) -> str:
@@ -137,6 +145,25 @@ def normalize_workspace_path(raw: str | None) -> str:
             path = path[1:]
         return path
     return raw
+
+
+def resolve_jj_cmd() -> str:
+    found = shutil.which("jj")
+    if not found:
+        raise RuntimeError("Missing required dependency 'jj' (Jujutsu VCS) on PATH.")
+    return found
+
+
+class _JjBackend(Protocol):
+    def check_available(self) -> None: ...
+
+
+class _CliJjApi:
+    def check_available(self) -> None:
+        resolve_jj_cmd()
+
+
+_jj_api: _JjBackend = _CliJjApi()
 
 
 class _GitHubBackend(Protocol):
@@ -805,6 +832,7 @@ def resolve_agentapi_cmd() -> list[str]:
 
 
 class _AgentApiBackend(Protocol):
+    def check_available(self) -> None: ...
     def send_message(
         self, conv_id: str, prompt: str, *, model: str = DEFAULT_MODEL
     ) -> bool: ...
@@ -812,6 +840,9 @@ class _AgentApiBackend(Protocol):
 
 
 class _CliAgentApi:
+    def check_available(self) -> None:
+        resolve_agentapi_cmd()
+
     def send_message(
         self, conv_id: str, prompt: str, *, model: str = DEFAULT_MODEL
     ) -> bool:
@@ -1089,9 +1120,19 @@ def run_cycle(
     return dispatched
 
 
+def check_runtime_prerequisites(*, workspace: str) -> None:
+    _agent_api.check_available()
+    _jj_api.check_available()
+    if workspace and not (Path(workspace) / ".jj").is_dir():
+        raise RuntimeError(
+            f"Workspace '{workspace}' is not initialized with Jujutsu (.jj directory missing). "
+            "Run 'jj git init --colocate' in the workspace before enabling the watcher."
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    if "/" not in args.repo:
+    if not is_valid_repo_nwo(args.repo):
         log(f"Invalid --repo '{args.repo}': expected owner/repo")
         return 2
     bot_login = normalize_login(args.bot_login)
@@ -1100,6 +1141,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             "Missing or empty --bot-login: a dedicated GitHub App bot login is required "
             "(e.g. --bot-login my-agent)."
         )
+        return 2
+    if not (0 <= args.webhook_port <= 65535):
+        log(f"Invalid --webhook-port '{args.webhook_port}': expected 0..65535")
         return 2
     webhook_secret = ""
     if args.webhook_port > 0:
@@ -1119,8 +1163,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         log(
             f"gh-app-auth check failed for github.com/{args.repo}: unattended sidecar requires "
             f"GitHub App authentication (`gh app-auth test --repo github.com/{args.repo}`). "
-            "Refusing to fall back to personal OAuth."
+            "Ensure 'gh' and the 'gh-app-auth' extension are installed and configured for your "
+            "GitHub App."
         )
+        return 2
+    try:
+        check_runtime_prerequisites(workspace=workspace)
+    except RuntimeError as exc:
+        log(str(exc))
         return 2
     state_path = args.state_file or default_state_file()
     pr_filter = set(args.prs or [])
