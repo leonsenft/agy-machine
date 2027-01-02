@@ -149,7 +149,6 @@ def run_test_cycle(
         state_path=state_path,
         bot_login="my-agent",
         pr_filter=pr_filter or set(),
-        snapshot_only=False,
     )
 
 
@@ -1821,29 +1820,6 @@ class WatcherTests(unittest.TestCase):
         st, failed = watcher.summarize_checks(pr)
         self.assertEqual(st, "FAILURE")
         self.assertEqual(failed[0].conclusion, "TIMED_OUT")
-
-    def test_snapshot_only_records_state_without_emitting_events(self) -> None:
-        pr = make_pr(
-            number=50,
-            reviews=[make_approved_review(database_id=50)],
-            comments=[
-                {
-                    "databaseId": 500,
-                    "author": {"login": "octocat"},
-                    "authorAssociation": "OWNER",
-                    "createdAt": "2026-12-26T03:00:00Z",
-                    "body": "Old comment",
-                }
-            ],
-        )
-        pr_state = PrState()
-
-        events = watcher.evaluate_pr(
-            "main", pr, pr_state, "my-agent", snapshot_only=True
-        )
-        self.assertEqual(events, [])
-        self.assertTrue(pr_state.initialized)
-        self.assertIn(500, pr_state.seen_issue_comment_ids)
 
     def test_new_pr_level_comment_triggers_review_feedback(self) -> None:
         pr = make_pr(

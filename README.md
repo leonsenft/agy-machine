@@ -102,14 +102,7 @@ agy plugin validate --strict .
 - **Startup errors:** Check `lastError` on the plugin's **Automations** tab if the sidecar fails to start.
 - **Desktop runtime `PATH`:** The desktop Antigravity App launches the sidecar via `uv` using the GUI process's `PATH` (not interactive shell dotfiles like `~/.zshrc`). Ensure `uv`, `gh`, `jj`, and `agentapi` (provided by Antigravity) are on the GUI `PATH`.
 - **Sandboxed Linux hosts:** If Linux sidecar sandboxing is enabled, ensure the sidecar has outbound access to GitHub (and `uv`'s cache/network on first run) and read access to your `gh` / `gh-app-auth` config.
-- **Seeding an existing repository:** To mark existing bot-authored PR comments as seen before enabling the sidecar:
-  ```bash
-  uv run --locked --no-dev sidecars/github-pr-watcher/watcher.py \
-    --repo owner/repo \
-    --bot-login my-agent \
-    --snapshot
-  ```
-- **Resetting tracked state:** Delete `state.json` in the sidecar's data directory (`$ANTIGRAVITY_EXECUTABLE_DATA_DIR/state.json`, or `~/.gemini/antigravity/sidecar_data/github-pr-watcher/data/state.json` standalone).
+- **Resetting tracked state:** Delete `state.json` in the sidecar's data directory (`$ANTIGRAVITY_EXECUTABLE_DATA_DIR/state.json`, located at `~/.gemini/antigravity/sidecar_data/gravship/github-pr-watcher/data/state.json`).
 - **Repositories without CI:** Auto-merge requires passing status checks; repositories without CI workflows will not auto-trigger merges.
 
 ## Roadmap
