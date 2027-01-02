@@ -104,7 +104,7 @@ agy plugin validate --strict .
 - **Sandboxed Linux hosts:** If Linux sidecar sandboxing is enabled, ensure the sidecar has outbound access to GitHub (and `uv`'s cache/network on first run) and read access to your `gh` / `gh-app-auth` config.
 - **Seeding an existing repository:** To mark existing bot-authored PR comments as seen before enabling the sidecar:
   ```bash
-  uv run --script sidecars/github-pr-watcher/watcher.py \
+  uv run --locked --no-dev sidecars/github-pr-watcher/watcher.py \
     --repo owner/repo \
     --bot-login my-agent \
     --snapshot
