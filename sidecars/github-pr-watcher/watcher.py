@@ -33,7 +33,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
-import http.server
 import json
 import os
 import re
@@ -45,10 +44,14 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Sequence
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Protocol
 
+from flask import Flask, abort, request
 from pydantic import ValidationError
+from werkzeug.exceptions import HTTPException
+from werkzeug.serving import BaseWSGIServer, WSGIRequestHandler, make_server
 
 from events import (
     PR_EVENTS_ADAPTER,
@@ -878,18 +881,15 @@ def dispatch_to_agentapi(
     return "new-conversation", new_conv_id
 
 
-def verify_github_signature(
-    secret: str, payload: bytes, sig_header: str | None
-) -> bool:
-    if not secret:
-        return False
-    if not sig_header or not sig_header.startswith("sha256="):
+def verify_github_signature(secret: str, payload: bytes, sig_header: str) -> bool:
+    sig = sig_header.strip()
+    if not secret or not sig.isascii():
         return False
     expected = (
         "sha256="
         + hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
     )
-    return hmac.compare_digest(expected, sig_header.strip())
+    return hmac.compare_digest(expected, sig)
 
 
 WEBHOOK_DEBOUNCE_SECS = 1.5
@@ -915,6 +915,13 @@ def should_wake_for_webhook(
     )
 
 
+class _WebhookRequestHandler(WSGIRequestHandler):
+    timeout = WEBHOOK_SOCKET_TIMEOUT_SECS
+
+    def log(self, type: str, message: str, *args: Any) -> None:
+        return
+
+
 def start_webhook_server(
     port: int,
     secret: str,
@@ -922,64 +929,48 @@ def start_webhook_server(
     *,
     target_repo: str,
     max_body_bytes: int = MAX_WEBHOOK_BODY_BYTES,
-) -> http.server.ThreadingHTTPServer:
-    class Handler(http.server.BaseHTTPRequestHandler):
-        timeout = WEBHOOK_SOCKET_TIMEOUT_SECS
+) -> BaseWSGIServer:
+    app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = max_body_bytes
 
-        def _respond(
-            self, status: int, body: bytes, content_type: str = "text/plain"
-        ) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.end_headers()
-            self.wfile.write(body)
+    @app.errorhandler(HTTPException)
+    def _handle_http_exception(err: HTTPException) -> tuple[dict[str, Any], int]:
+        return (
+            {"detail": err.description},
+            err.code or HTTPStatus.INTERNAL_SERVER_ERROR,
+        )
 
-        def do_GET(self) -> None:  # noqa: N802
-            if self.path.rstrip("/") == "/health":
-                self._respond(200, b'{"status":"ok"}\n', "application/json")
-                return
-            self._respond(404, b"not found\n")
+    @app.get("/health")
+    def _health() -> dict[str, str]:
+        return {"status": "ok"}
 
-        def do_POST(self) -> None:  # noqa: N802
-            raw_length = self.headers.get("Content-Length")
-            if raw_length is None:
-                self._respond(411, b"missing content-length\n")
-                return
-            try:
-                length = int(raw_length)
-                if length < 0:
-                    raise ValueError
-            except ValueError:
-                self._respond(400, b"invalid content-length\n")
-                return
-            if length > max_body_bytes:
-                self._respond(413, b"payload too large\n")
-                return
+    @app.post("/")
+    def _webhook() -> tuple[dict[str, Any], int]:
+        body = request.get_data(cache=False)
+        sig = request.headers.get("X-Hub-Signature-256", "")
+        if not verify_github_signature(secret, body, sig):
+            abort(HTTPStatus.UNAUTHORIZED, "invalid signature")
+        gh_event = request.headers.get("X-GitHub-Event", "").strip().lower()
+        if gh_event == "ping":
+            log("GitHub webhook ping received and verified.")
+            return {"ok": True, "event": "ping"}, HTTPStatus.OK
+        if should_wake_for_webhook(gh_event, body, target_repo=target_repo):
+            log(f"Webhook received ({gh_event}); waking sync loop immediately")
+            wake_event.set()
+        return {"ok": True, "status": "accepted"}, HTTPStatus.ACCEPTED
 
-            body = self.rfile.read(length)
-            if not verify_github_signature(
-                secret, body, self.headers.get("X-Hub-Signature-256")
-            ):
-                self._respond(401, b"invalid signature\n")
-                return
-            gh_event = self.headers.get("X-GitHub-Event", "").strip().lower()
-            if gh_event == "ping":
-                log("GitHub webhook ping received and verified.")
-                self._respond(200, b'{"ok":true,"event":"ping"}\n', "application/json")
-                return
-            if should_wake_for_webhook(gh_event, body, target_repo=target_repo):
-                log(f"Webhook received ({gh_event}); waking sync loop immediately")
-                wake_event.set()
-            self._respond(202, b'{"ok":true,"status":"accepted"}\n', "application/json")
-
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            return
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server = make_server(
+        "127.0.0.1",
+        port,
+        app,
+        threaded=True,
+        request_handler=_WebhookRequestHandler,
+    )
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
     thread.start()
-    actual_port = server.server_address[1]
-    log(f"Webhook listener active on http://127.0.0.1:{actual_port} (HMAC verified)")
+    log(f"Webhook listener active on http://127.0.0.1:{server.port} (HMAC verified)")
     return server
 
 
@@ -1146,7 +1137,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if sig_num is not None:
             signal.signal(sig_num, _handle_shutdown)
 
-    server: http.server.ThreadingHTTPServer | None = None
+    server: BaseWSGIServer | None = None
     if args.webhook_port > 0:
         server = start_webhook_server(
             args.webhook_port,
