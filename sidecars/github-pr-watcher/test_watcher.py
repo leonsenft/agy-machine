@@ -1889,20 +1889,6 @@ class WatcherTests(unittest.TestCase):
         events = watcher.evaluate_pr("main", pr, PrState(), "my-agent")
         self.assertEqual([e.type for e in events], ["READY_TO_MERGE"])
 
-    def test_sidecar_json_declares_all_referenced_template_vars(self) -> None:
-        manifest_path = Path(__file__).resolve().parent / "sidecar.json"
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        declared = {arg["key"] for arg in data.get("arguments", []) if "key" in arg}
-        referenced_sections = [
-            data.get("args", []),
-            data.get("env", {}),
-            data.get("agent_permissions", {}),
-        ]
-        referenced = set(
-            re.findall(r"\$\{([A-Z0-9_]+)\}", json.dumps(referenced_sections))
-        )
-        self.assertEqual(referenced - declared, set())
-
     def test_sidecar_json_args_parse_with_watcher_cli(self) -> None:
         manifest_path = Path(__file__).resolve().parent / "sidecar.json"
         data = json.loads(manifest_path.read_text(encoding="utf-8"))

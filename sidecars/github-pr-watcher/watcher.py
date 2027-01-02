@@ -1,8 +1,4 @@
-#!/usr/bin/env -S uv run --script
-# /// script
-# requires-python = ">=3.15"
-# dependencies = ["pydantic>=2"]
-# ///
+#!/usr/bin/env -S uv run --locked --no-dev
 """Antigravity Desktop App Sidecar: Silent GitHub PR Lifecycle Watcher.
 
 Runs silently alongside the desktop Antigravity App (0 LLM tokens and 0 chat

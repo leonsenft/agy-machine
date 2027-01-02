@@ -4,7 +4,8 @@
   "command": "uv",
   "args": [
     "run",
-    "--script",
+    "--locked",
+    "--no-dev",
     "watcher.py",
     "--repo",
     "${REPO}",
@@ -20,7 +21,8 @@
     "${WORKSPACE}"
   ],
   "env": {
-    "GITHUB_WEBHOOK_SECRET": "${GITHUB_WEBHOOK_SECRET}"
+    "GITHUB_WEBHOOK_SECRET": "${GITHUB_WEBHOOK_SECRET}",
+    "UV_PROJECT_ENVIRONMENT": "${PLUGIN_DATA}/venv"
   },
   "restart_policy": "always",
   "arguments": [
