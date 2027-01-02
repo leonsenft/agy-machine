@@ -242,6 +242,7 @@ def default_state_file() -> Path:
         / ".gemini"
         / "antigravity"
         / "sidecar_data"
+        / "gravship"
         / "github-pr-watcher"
         / "data"
         / "state.json"
@@ -571,7 +572,6 @@ def evaluate_pr(
     pr: PullRequest,
     pr_state: PrState,
     bot_login: str,
-    snapshot_only: bool = False,
 ) -> list[PrEvent]:
     normalized_bot = normalize_login(bot_login)
     initialized = pr_state.initialized
@@ -589,51 +589,50 @@ def evaluate_pr(
     )
 
     events: list[PrEvent] = []
-    if not snapshot_only:
-        head_oid = pr.head_ref_oid
-        has_new_feedback = bool(feedback_reviews or thread_comments or pr_comments)
+    head_oid = pr.head_ref_oid
+    has_new_feedback = bool(feedback_reviews or thread_comments or pr_comments)
 
-        if has_new_feedback:
-            events.append(
-                ReviewFeedbackEvent(
-                    reviews=feedback_reviews,
-                    thread_comments=thread_comments,
-                    pr_comments=pr_comments,
-                    unresolved_threads=unresolved_count,
-                )
+    if has_new_feedback:
+        events.append(
+            ReviewFeedbackEvent(
+                reviews=feedback_reviews,
+                thread_comments=thread_comments,
+                pr_comments=pr_comments,
+                unresolved_threads=unresolved_count,
             )
+        )
 
-        ci_state, failed_checks = summarize_checks(pr)
-        if (
-            ci_state == "FAILURE"
-            and head_oid
-            and head_oid not in pr_state.reported_ci_failure_shas
-        ):
-            pr_state.reported_ci_failure_shas.add(head_oid)
-            events.append(CiFailedEvent(failed_checks=failed_checks))
+    ci_state, failed_checks = summarize_checks(pr)
+    if (
+        ci_state == "FAILURE"
+        and head_oid
+        and head_oid not in pr_state.reported_ci_failure_shas
+    ):
+        pr_state.reported_ci_failure_shas.add(head_oid)
+        events.append(CiFailedEvent(failed_checks=failed_checks))
 
-        approved, approvers = is_approved_by_collaborator(pr, normalized_bot)
-        if (
-            head_oid
-            and head_oid not in pr_state.reported_merge_ready_shas
-            and _is_ready_to_merge(
-                default_branch,
-                pr,
-                approved=approved,
+    approved, approvers = is_approved_by_collaborator(pr, normalized_bot)
+    if (
+        head_oid
+        and head_oid not in pr_state.reported_merge_ready_shas
+        and _is_ready_to_merge(
+            default_branch,
+            pr,
+            approved=approved,
+            ci_state=ci_state,
+            unresolved_count=unresolved_count,
+            has_new_feedback=has_new_feedback,
+        )
+    ):
+        pr_state.reported_merge_ready_shas.add(head_oid)
+        events.append(
+            ReadyToMergeEvent(
+                approvers=approvers,
                 ci_state=ci_state,
-                unresolved_count=unresolved_count,
-                has_new_feedback=has_new_feedback,
+                merge_state_status=pr.merge_state_status,
+                unresolved_threads=unresolved_count,
             )
-        ):
-            pr_state.reported_merge_ready_shas.add(head_oid)
-            events.append(
-                ReadyToMergeEvent(
-                    approvers=approvers,
-                    ci_state=ci_state,
-                    merge_state_status=pr.merge_state_status,
-                    unresolved_threads=unresolved_count,
-                )
-            )
+        )
 
     pr_state.initialized = True
     pr_state.seen_review_ids.update(all_review_ids)
@@ -1028,9 +1027,6 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--once", action="store_true", help="Run a single poll cycle and exit"
     )
-    parser.add_argument(
-        "--snapshot", action="store_true", help="Seed state file without dispatching"
-    )
     return parser.parse_args(list(argv) if argv is not None else None)
 
 
@@ -1042,7 +1038,6 @@ def run_cycle(
     state_path: Path,
     bot_login: str,
     pr_filter: set[int],
-    snapshot_only: bool,
     model: str = DEFAULT_MODEL,
 ) -> int:
     state = load_state(state_path)
@@ -1065,9 +1060,8 @@ def run_cycle(
             pr=pr,
             pr_state=candidate_state,
             bot_login=bot_login,
-            snapshot_only=snapshot_only,
         )
-        if snapshot_only or not pr_events:
+        if not pr_events:
             state.prs[pr_key] = candidate_state
             continue
 
@@ -1180,19 +1174,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     state_path=state_path,
                     bot_login=bot_login,
                     pr_filter=pr_filter,
-                    snapshot_only=args.snapshot,
                     model=args.model,
                 )
-                if args.snapshot:
-                    log("Snapshot complete; exiting.")
-                    return 0
                 if args.once:
                     log(f"Single poll complete (dispatched={dispatched}); exiting.")
                     return 0
                 backoff = max(args.interval, 5)
             except Exception as exc:
                 log(f"Poll error (retrying in {backoff}s): {exc}")
-                if args.once or args.snapshot:
+                if args.once:
                     return 1
                 wake_event.wait(timeout=backoff)
                 if stop_event.is_set():
